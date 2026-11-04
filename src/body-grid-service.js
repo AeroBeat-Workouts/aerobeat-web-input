@@ -109,6 +109,30 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  */
 
 /**
+ * Read-only numerical interpretation observation, not restorable calibration
+ * or live evidence. Source identity/aspect describe the current source; bounds,
+ * baseline and shoulder may be retained from an invalidated generation.
+ * @typedef {Object} AeroCalibrationModel
+ * @property {"aerobeat/calibration_model"} schema Observation schema.
+ * @property {1} version Observation version.
+ * @property {number} timestampMs Current service time; reading never advances it.
+ * @property {string | null} calibrationId Retained calibration generation, if any.
+ * @property {import("@aerobeat/web-contracts").AeroCalibrationState} calibrationState Current calibration state.
+ * @property {import("@aerobeat/web-contracts").AeroReadinessState} readiness Current readiness.
+ * @property {string | null} invalidationReason Current invalidation reason.
+ * @property {boolean} freshCalibrationRequired Whether a new calibration is required.
+ * @property {boolean} retainedGeometryDimmed Whether retained geometry is dim display-only state.
+ * @property {string | null} sourceIdentity Current source/mirror/aspect identity; null until connected.
+ * @property {number} sourceAspectRatio Current source width/height, initially the configured default.
+ * @property {Readonly<AeroCalibratedBounds> | null} bounds Athlete top-left source-normalized bounds, not calibrated-grid coordinates.
+ * @property {Readonly<{x:number,y:number}> | null} normalizedNoseBaseline Averaged calibration nose normalized against bounds: X right-positive, Y down-positive; not camera, world or [-1,1] deflection coordinates.
+ * @property {number | null} calibratedShoulderWorldY Averaged shoulder in judge/world Y.
+ * @property {Readonly<import("@aerobeat/web-contracts").AeroGridDescriptor>} grid Body grid.
+ * @property {Readonly<import("@aerobeat/web-contracts").AeroGridDescriptor>} subgrid Body subgrid.
+ * @property {Readonly<{padding:Readonly<AeroBodyGridPadding>,hysteresisRatio:number,directionHistoryWindowMs:number,directionMinimumMagnitude:number,calibrationDefaults:typeof calibrationDefaults,trackingLossHysteresisConsecutiveFails:number,recoveryHoldMs:number,lossDecisionAnchorNames:readonly AeroUpperBodyAnchorName[],upperBodyAnchorNames:readonly AeroUpperBodyAnchorName[],checkpointFreshnessMs:number,straightQualificationMs:number,straightContinuityGapMs:number,minimumParallaxHeadroom:number,kneeVisibilityRequired:boolean,midGameRecalibrationEnabled:boolean}>} interpretation Actual normalized tuning and calibration/tracking defaults; no prediction or gameplay authority.
+ */
+
+/**
  * @typedef {Object} AeroBodyGridService
  * @property {"aero.input.body-grid"} serviceId Service ID.
  * @property {(sample: AeroPoseRoutingSample | NormalizedPoseFrame, context?: AeroBodyGridSampleContext) => AeroBodyGridServiceSnapshot} processPoseSample Process one measured or explicitly predicted sample.
@@ -117,6 +141,7 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  * @property {(required:boolean) => AeroBodyGridServiceSnapshot} setKneeVisibilityRequired Restart an in-progress hold when the active calibration mode changes.
  * @property {(timestampMs: number, maximumAgeMs?: number) => AeroGameplayEvidenceSnapshot | null} getFreshEvidence Return current measured evidence only when safe and fresh.
  * @property {() => readonly AeroGameplayEvidenceSnapshot[]} getEvidenceHistory Return bounded immutable measured history.
+ * @property {() => Readonly<AeroCalibrationModel>} getCalibrationModel Return a deeply immutable JSON-safe numerical observation without changing snapshots, listeners, clocks or evidence. No import/restore authority.
  * @property {() => AeroBodyGridServiceSnapshot} getSnapshot Return latest immutable snapshot.
  * @property {(listener: (snapshot: AeroBodyGridServiceSnapshot) => void) => () => void} subscribe Subscribe to immutable snapshots.
  * @property {() => void} destroy Destroy session-only state and subscribers.
@@ -1199,6 +1224,45 @@ export function createAeroBodyGridService(options = {}) {
     return sample;
   }
 
+  /** @returns {Readonly<AeroCalibrationModel>} */
+  function getCalibrationModel() {
+    return deepFreeze({
+      schema: "aerobeat/calibration_model",
+      version: 1,
+      timestampMs,
+      calibrationId,
+      calibrationState: destroyed ? "invalidated" : calibrationState,
+      readiness: destroyed ? "destroyed" : readiness,
+      invalidationReason,
+      freshCalibrationRequired,
+      retainedGeometryDimmed: latestSnapshot.retainedGeometryDimmed,
+      sourceIdentity,
+      sourceAspectRatio: sourceAspect,
+      bounds: bounds === null ? null : { ...bounds },
+      normalizedNoseBaseline: baselineNose === null ? null : { ...baselineNose },
+      calibratedShoulderWorldY,
+      grid: { ...athleteBodyGrid4x3 },
+      subgrid: { ...athleteBodySubgrid8x6 },
+      interpretation: {
+        padding: { ...padding },
+        hysteresisRatio,
+        directionHistoryWindowMs,
+        directionMinimumMagnitude,
+        calibrationDefaults: { ...calibrationDefaults },
+        trackingLossHysteresisConsecutiveFails,
+        recoveryHoldMs,
+        lossDecisionAnchorNames: [...lossDecisionAnchorNames],
+        upperBodyAnchorNames: [...upperBodyAnchorNames],
+        checkpointFreshnessMs: prototypeJudgementDefaults.checkpointFreshnessMs,
+        straightQualificationMs: prototypeJudgementDefaults.straightQualificationMs,
+        straightContinuityGapMs: prototypeJudgementDefaults.straightContinuityGapMs,
+        minimumParallaxHeadroom,
+        kneeVisibilityRequired,
+        midGameRecalibrationEnabled
+      }
+    });
+  }
+
   const serviceValue = {
     serviceId: aeroBodyGridServiceId,
     processPoseSample,
@@ -1220,6 +1284,7 @@ export function createAeroBodyGridService(options = {}) {
       midGameRecalibrationEnabled = enabled === true;
     },
     getFreshEvidence,
+    getCalibrationModel,
     getEvidenceHistory() {
       return Object.freeze([...evidenceHistory]);
     },

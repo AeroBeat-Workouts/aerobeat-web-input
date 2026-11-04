@@ -14,7 +14,7 @@ It does not own camera permissions, CV model selection, vendor adapters, UI comp
 
 - `createAeroBodyGridService()` / `aeroBodyGridServiceId` for one reconnectable service per `aero-game`;
 - immutable calibration, tracking, anchor, cell-entry, evidence, straight-qualification, and prediction-diagnostic snapshots;
-- fresh-evidence/history queries, subscriptions, explicit reset, no-frame timeout advancement, and destroy;
+- fresh-evidence/history queries, read-only `getCalibrationModel()` observations, subscriptions, explicit reset, no-frame timeout advancement, and destroy;
 - existing measured/predicted routing, predictor, and held-out oracle exports.
 
 The prior viewport-clamped bucketing path is removed. Legacy draft routing now uses the public camera-preview-to-athlete transform and no-clamp 4x3 descriptor, so athlete-facing columns are intentionally opposed to camera-image columns.
@@ -31,6 +31,21 @@ The prior viewport-clamped bucketing path is removed. Legacy draft routing now u
 - Malformed, duplicate-anchor, duplicate-frame, and timestamp-rollback input cannot mutate scoring truth; one failing subscriber cannot interrupt other subscribers or pose processing.
 
 The source owns preview mirroring. Input applies exactly one public transform: camera `(x,y)` becomes athlete `(1-x,y)`. The calibrated grid is top-left row-major (`0..11`) with an 8x6 subgrid (`0..47`). Mapping never clamps; out-of-grid anchors preserve raw diagnostics and expose null scoring cells.
+
+## Read-only calibration model
+
+`service.getCalibrationModel()` returns a fresh, deeply immutable JSON-safe `aerobeat/calibration_model` v1 observation for numeric movement recordings. It reads existing state only: no clock advancement, snapshot replacement, listener notification, evidence emission or calibration change. It has no import/restore counterpart and grants no live-camera or scoring authority. Assembly owns recording frequency/storage and Test replay; this method does not record anything itself.
+
+The model contains:
+
+- `timestampMs`, `calibrationId`, `calibrationState`, `readiness`, `invalidationReason`, `freshCalibrationRequired`, and `retainedGeometryDimmed`;
+- current `sourceIdentity` (media/pose/mirror/aspect) and `sourceAspectRatio` (source pixel width/height);
+- actual `bounds`, `normalizedNoseBaseline`, `calibratedShoulderWorldY`, `grid` and `subgrid`;
+- `interpretation`: actual normalized `padding`, `hysteresisRatio`, `directionHistoryWindowMs`, `directionMinimumMagnitude`, shared `calibrationDefaults`, `trackingLossHysteresisConsecutiveFails`, `recoveryHoldMs`, `lossDecisionAnchorNames`, `upperBodyAnchorNames`, `checkpointFreshnessMs`, `straightQualificationMs`, `straightContinuityGapMs`, `minimumParallaxHeadroom`, and current `kneeVisibilityRequired` / `midGameRecalibrationEnabled` switches.
+
+Bounds are in source-normalized athlete top-left space after the single camera `(1-x,y)` transform. They may extend outside `[0,1]` with padding. A measured camera landmark maps to calibrated marker coordinates as `x = (1-cameraX-left)/(right-left)`, `y = (cameraY-top)/(bottom-top)`, without clamping. The nose baseline is the hold-window averaged nose in **these calibrated bounds-normalized coordinates**, X right-positive/Y down-positive, not camera coordinates, world coordinates or signed parallax deflection. Nose offset is measured position minus that baseline. Signed parallax divides the offset by baseline-to-selected-edge headroom and clamps to `[-1,1]`. Shoulder world Y is `2.5 - 3 * normalizedShoulderY`.
+
+Before calibration, ID/bounds/baseline/shoulder are null; source identity is null until connected, while aspect reports the configured default. Reset/source/aspect changes retain the old geometry, ID, baseline and shoulder exactly as the service does, with invalidation/fresh-calibration/dim flags: **retained does not mean valid**. Source identity/aspect always describe the current source, not the source that produced invalid retained geometry. A new measured hold replaces the generation atomically. Destroy reports destroyed readiness and clears baseline/shoulder, retaining only the service's existing invalid geometry/ID. These observations are not sufficient to restore temporal hysteresis/tracking history or create evidence.
 
 ## Evidence contract
 
@@ -69,6 +84,6 @@ npm run test:browser
 npm pack --dry-run
 ```
 
-Validation covers predictive separation, T-pose gates/averaging/release/refire, aspect/padding, source/mirror identity, exact corners, no-clamp invalidity, hysteresis/cardinal nose entries, rolling eight-way wrist octants/cadence/smoothing/shoulder translation/ambiguity/resets, same-sample and overlapping Boxing evidence, measured straight continuity, freshness, sustained/no-frame tracking loss, reset/recalibration, immutable subscriptions, teardown, package contents, and Chromium import/calibration smoke. Service and Chromium regressions include stable 4 FPS calibration with interleaved idle ticks in both knee modes. Service checks also cover measurement-only averaging, immediate measured failures, the exact 750ms expiry boundary, prolonged silence, and source/manual resets.
+Validation covers predictive separation, T-pose gates/averaging/release/refire, aspect/padding, source/mirror identity, exact corners, no-clamp invalidity, hysteresis/cardinal nose entries, rolling eight-way wrist octants/cadence/smoothing/shoulder translation/ambiguity/resets, same-sample and overlapping Boxing evidence, measured straight continuity, freshness, sustained/no-frame tracking loss, reset/recalibration, immutable subscriptions, teardown, package contents, and Chromium import/calibration smoke. Service and Chromium regressions include stable 4 FPS calibration with interleaved idle ticks in both knee modes. Service checks also cover measurement-only averaging, immediate measured failures, the exact 750ms expiry boundary, prolonged silence, and source/manual resets. The normal `validate-body-grid-service.js` check also verifies measured calibration-model bounds/mapping/averaged nose offset, padded/aspect-aware shoulder height, JSON/deep immutability, zero read-side snapshot/listener/evidence/clock mutation, retained-invalid reset/source/mirror/media/aspect state and measured replacement generations.
 
 Repo decisions live under `docs/decisions/`; public contributor documentation belongs in `aerobeat-web-docs` after acceptance.

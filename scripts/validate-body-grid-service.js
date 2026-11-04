@@ -1226,4 +1226,160 @@ service.destroy();
 assert.equal(service.getSnapshot().calibration.readiness, "destroyed");
 assert.equal(service.getEvidenceHistory().length, 0);
 
-console.log("Calibrated body-grid service validation passed.");
+// Read-only calibration-model observations explain actual measured mapping.
+{
+  const modelService = createAeroBodyGridService({
+    calibrationIdPrefix: "model", sourceAspectRatio: 4 / 3,
+    padding: { left: .1, right: .2, top: .25, bottom: .5 },
+    hysteresisRatio: .04, directionHistoryWindowMs: 999, directionMinimumMagnitude: -1
+  });
+  let observed = 0;
+  modelService.subscribe(() => { observed++; });
+  const frozenTree = (value) => {
+    if (value !== null && typeof value === "object") {
+      assert.ok(Object.isFrozen(value), "every model object/array is immutable");
+      for (const nested of Object.values(value)) frozenTree(nested);
+    }
+  };
+  const readModel = () => {
+    const before = modelService.getSnapshot();
+    const historyBefore = modelService.getEvidenceHistory();
+    const notificationsBefore = observed;
+    const model = modelService.getCalibrationModel();
+    assert.equal(modelService.getSnapshot(), before, "read cannot replace a snapshot or advance any clock");
+    assert.deepEqual(modelService.getEvidenceHistory(), historyBefore, "read cannot change evidence history");
+    assert.equal(modelService.getSnapshot().latestEvidence, before.latestEvidence);
+    assert.equal(observed, notificationsBefore, "read cannot notify listeners");
+    assert.equal(model.timestampMs, before.timestampMs);
+    frozenTree(model);
+    assert.deepEqual(JSON.parse(JSON.stringify(model)), model, "model round-trips losslessly through JSON");
+    assert.deepEqual(modelService.getCalibrationModel(), model, "repeat reads observe identical state");
+    return model;
+  };
+  const closeModel = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} != ${expected}`);
+  let model = readModel();
+  assert.equal(model.schema, "aerobeat/calibration_model");
+  assert.equal(model.version, 1);
+  assert.equal(model.calibrationId, null);
+  assert.equal(model.sourceIdentity, null);
+  assert.equal(model.sourceAspectRatio, 4 / 3, "before connection reports actual configured default aspect");
+  assert.equal(model.bounds, null);
+  assert.equal(model.normalizedNoseBaseline, null);
+  assert.equal(model.calibratedShoulderWorldY, null);
+  assert.equal(model.freshCalibrationRequired, true);
+  assert.equal(model.retainedGeometryDimmed, false, "no geometry is invented before calibration");
+  assert.deepEqual(model.interpretation.padding, { left: .1, right: .2, top: .25, bottom: .5 });
+  assert.equal(model.interpretation.hysteresisRatio, .04);
+  assert.equal(model.interpretation.directionHistoryWindowMs, 500, "actual bounded tuning, not raw constructor input");
+  assert.equal(model.interpretation.directionMinimumMagnitude, .01);
+  assert.deepEqual(model.interpretation.calibrationDefaults, { requiredConfidence: .5, holdDurationMs: 2000, cooldownDurationMs: 2000, trackingLossPauseMs: 750, wristElbowVerticalRatio: .35, minimumElbowAngleDeg: 130 });
+  assert.equal(model.interpretation.trackingLossHysteresisConsecutiveFails, 3);
+  assert.equal(model.interpretation.recoveryHoldMs, 300);
+  assert.deepEqual(model.interpretation.lossDecisionAnchorNames, ["nose", "left_wrist", "right_wrist"]);
+  assert.deepEqual(model.interpretation.upperBodyAnchorNames, names);
+  assert.equal(model.interpretation.checkpointFreshnessMs, 150);
+  assert.equal(model.interpretation.straightQualificationMs, 100);
+  assert.equal(model.interpretation.straightContinuityGapMs, 150);
+  assert.equal(model.interpretation.minimumParallaxHeadroom, 1e-6);
+  assert.equal(model.grid.columns, 4);
+  assert.equal(model.grid.rows, 3);
+  assert.equal(model.subgrid.columns, 8);
+  assert.equal(model.subgrid.rows, 6);
+  for (let index = 0; index <= 8; index++) {
+    modelService.processPoseSample(pose(index * 250, { nose: { x: .45 + index * .01, y: .28 + index * .005 } }));
+    readModel();
+  }
+  model = readModel();
+  assert.equal(model.calibrationId, "model-1");
+  assert.equal(model.freshCalibrationRequired, false);
+  assert.equal(model.retainedGeometryDimmed, false);
+  assert.deepEqual(model.bounds, modelService.getSnapshot().calibration.bounds);
+  closeModel(model.bounds.left, .14);
+  closeModel(model.bounds.right, .92);
+  closeModel(model.bounds.top, -.05);
+  closeModel(model.bounds.bottom, 1);
+  const mapFromModel = (camera) => ({
+    x: (1 - camera.x - model.bounds.left) / (model.bounds.right - model.bounds.left),
+    y: (camera.y - model.bounds.top) / (model.bounds.bottom - model.bounds.top)
+  });
+  const expectedBaseline = mapFromModel({ x: .49, y: .30 });
+  closeModel(model.normalizedNoseBaseline.x, expectedBaseline.x);
+  closeModel(model.normalizedNoseBaseline.y, expectedBaseline.y);
+  closeModel(model.calibratedShoulderWorldY, 2.5 - 3 * mapFromModel({ x: .5, y: .4 }).y);
+  const measured = pose(2250, { ...releasedChanges, nose: { x: .42, y: .36 } });
+  modelService.processPoseSample(measured);
+  model = readModel();
+  for (const landmark of measured.landmarks) {
+    const anchor = modelService.getSnapshot().anchors.find((entry) => entry.anchor === landmark.name);
+    const expected = mapFromModel(landmark);
+    closeModel(anchor.rawX, expected.x);
+    closeModel(anchor.rawY, expected.y);
+    closeModel(anchor.x, expected.x);
+    closeModel(anchor.y, expected.y);
+  }
+  const nose = modelService.getSnapshot().anchors.find((entry) => entry.anchor === "nose");
+  const parallax = modelService[Symbol.for("aerobeat.web-input.internal-measured-nose-parallax")]();
+  for (const axis of ["x", "y"]) {
+    const delta = nose[axis] - model.normalizedNoseBaseline[axis];
+    const headroom = delta < 0 ? model.normalizedNoseBaseline[axis] : 1 - model.normalizedNoseBaseline[axis];
+    closeModel(parallax[`${axis}Deflection`], Math.max(-1, Math.min(1, delta / headroom)));
+  }
+  assert.throws(() => { model.normalizedNoseBaseline.x = 99; }, TypeError);
+  assert.throws(() => { model.bounds.left = 99; }, TypeError);
+  assert.throws(() => { model.interpretation.padding.left = 99; }, TypeError);
+  assert.throws(() => { model.interpretation.lossDecisionAnchorNames.push("fake"); }, TypeError);
+  const captured = JSON.parse(JSON.stringify(model));
+  modelService.resetCalibration("model-reset");
+  const resetModel = readModel();
+  assert.equal(resetModel.invalidationReason, "model-reset");
+  assert.equal(resetModel.freshCalibrationRequired, true);
+  assert.equal(resetModel.retainedGeometryDimmed, true);
+  assert.equal(resetModel.calibrationId, model.calibrationId);
+  assert.deepEqual(resetModel.bounds, model.bounds);
+  assert.deepEqual(resetModel.normalizedNoseBaseline, model.normalizedNoseBaseline);
+  assert.equal(resetModel.calibratedShoulderWorldY, model.calibratedShoulderWorldY);
+  assert.deepEqual(model, captured, "a captured model never changes with later service state");
+  modelService.setKneeVisibilityRequired(true);
+  modelService.setMidGameRecalibrationEnabled(false);
+  assert.equal(readModel().interpretation.kneeVisibilityRequired, true);
+  assert.equal(readModel().interpretation.midGameRecalibrationEnabled, false);
+  modelService.destroy();
+  const destroyedModel = readModel();
+  assert.equal(destroyedModel.readiness, "destroyed");
+  assert.equal(destroyedModel.invalidationReason, "destroyed");
+  assert.equal(destroyedModel.normalizedNoseBaseline, null);
+  assert.equal(destroyedModel.calibratedShoulderWorldY, null);
+  assert.equal(destroyedModel.freshCalibrationRequired, true);
+}
+for (const kind of ["source", "mirror", "aspect", "media"]) {
+  const modelService = createAeroBodyGridService({ calibrationIdPrefix: `model-${kind}` });
+  calibrate(modelService);
+  const before = modelService.getCalibrationModel();
+  const changed = kind === "source" ? pose(2500, releasedChanges, { sourceId: "camera-b" })
+    : pose(2500, releasedChanges, { mirrored: kind !== "mirror" });
+  modelService.processPoseSample(changed, kind === "aspect" ? { sourceAspectRatio: 4 / 3 } : kind === "media" ? { sourceChangeId: "media-b" } : {});
+  const after = modelService.getCalibrationModel();
+  assert.notEqual(after.sourceIdentity, before.sourceIdentity);
+  assert.equal(after.sourceIdentity, modelService.getSnapshot().sourceIdentity);
+  assert.equal(after.sourceAspectRatio, kind === "aspect" ? 4 / 3 : 16 / 9, "aspect describes current source, not retained invalid geometry");
+  assert.equal(after.invalidationReason, "source_changed");
+  assert.equal(after.freshCalibrationRequired, true);
+  assert.equal(after.retainedGeometryDimmed, true);
+  assert.equal(after.calibrationId, before.calibrationId);
+  assert.deepEqual(after.bounds, before.bounds);
+  assert.deepEqual(after.normalizedNoseBaseline, before.normalizedNoseBaseline);
+  for (let t = 2750; t <= 4750; t += 250) {
+    modelService.processPoseSample(pose(t, {}, { sourceId: changed.sourceId, mirrored: changed.mirrored }), kind === "aspect" ? { sourceAspectRatio: 4 / 3 } : kind === "media" ? { sourceChangeId: "media-b" } : {});
+  }
+  const replaced = modelService.getCalibrationModel();
+  assert.notEqual(replaced.calibrationId, before.calibrationId, "new measured hold replaces the retained generation");
+  assert.equal(replaced.freshCalibrationRequired, false);
+  assert.equal(replaced.retainedGeometryDimmed, false);
+  assert.equal(replaced.sourceIdentity, after.sourceIdentity);
+  assert.equal(replaced.sourceAspectRatio, after.sourceAspectRatio);
+  assert.ok(Math.abs(replaced.normalizedNoseBaseline.y - (.3 - replaced.bounds.top) / (replaced.bounds.bottom - replaced.bounds.top)) < 1e-12);
+  if (kind === "aspect") assert.notDeepEqual(replaced.bounds, before.bounds, "replacement geometry uses the new aspect");
+  modelService.destroy();
+}
+
+console.log("Calibrated body-grid service validation passed (including read-only calibration model).");
