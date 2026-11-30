@@ -87,3 +87,9 @@ npm pack --dry-run
 Validation covers predictive separation, T-pose gates/averaging/release/refire, aspect/padding, source/mirror identity, exact corners, no-clamp invalidity, hysteresis/cardinal nose entries, rolling eight-way wrist octants/cadence/smoothing/shoulder translation/ambiguity/resets, same-sample and overlapping Boxing evidence, measured straight continuity, freshness, sustained/no-frame tracking loss, reset/recalibration, immutable subscriptions, teardown, package contents, and Chromium import/calibration smoke. Service and Chromium regressions include stable 4 FPS calibration with interleaved idle ticks in both knee modes. Service checks also cover measurement-only averaging, immediate measured failures, the exact 750ms expiry boundary, prolonged silence, and source/manual resets. The normal `validate-body-grid-service.js` check also verifies measured calibration-model bounds/mapping/averaged nose offset, padded/aspect-aware shoulder height, JSON/deep immutability, zero read-side snapshot/listener/evidence/clock mutation, retained-invalid reset/source/mirror/media/aspect state and measured replacement generations.
 
 Repo decisions live under `docs/decisions/`; public contributor documentation belongs in `aerobeat-web-docs` after acceptance.
+
+## License
+
+The code is [MIT](LICENSE), Copyright (c) 2026 Gambit Games LLC.
+
+AeroBeat, the AeroBeat logo and AeroBeat art are trademarks of Gambit Games LLC. The open-source license covers the code only and grants no right to use the AeroBeat name or branding; forks must use a different name.

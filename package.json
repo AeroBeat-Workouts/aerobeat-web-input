@@ -1,12 +1,13 @@
 {
   "name": "@aerobeat/web-input",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "files": [
     "src/",
     "README.md",
-    "LICENSE.md",
+    "LICENSE",
     "docs/decisions/"
   ],
   "exports": {
