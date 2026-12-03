@@ -348,7 +348,7 @@ export function createAeroBodyGridService(options = {}) {
 
   /**
    * Full calibration invalidation: source change, manual reset, uncalibrated
-   * tracking loss, or complete selected-hand input loss. Other calibrated
+   * tracking loss, or loss of the selected scoring wrist. Other calibrated
    * mid-run loss uses enterTrackingFreeze and retains its held geometry.
    *
    * @param {string} reason
@@ -464,7 +464,7 @@ export function createAeroBodyGridService(options = {}) {
   }
 
   /**
-   * The tracking-loss gate has tripped. Complete selected-hand input loss
+   * The tracking-loss gate has tripped. Losing the selected scoring wrist
    * pauses and invalidates scoring even with calibrated bounds/held evidence.
    * Other calibrated losses freeze; absent bounds/evidence use the existing
    * full-pause + fresh-calibration path.
@@ -474,10 +474,11 @@ export function createAeroBodyGridService(options = {}) {
   function triggerTrackingPause(sampleTimestamp) {
     timestampMs = Math.max(timestampMs, sampleTimestamp);
     lossDurationMs = Math.max(calibrationDefaults.trackingLossPauseMs, lossDurationMs);
-    // A selected-hand run cannot remain playable on a held pose when the
-    // entire camera input is gone. Keep existing partial/default freezes.
+    // The chosen wrist is the player's only scoring hand: losing it must
+    // pause, even with other joints visible. Torso/elbow-only and default
+    // two-hand losses retain their existing freeze behavior.
     const selectedInputLost = activeHand !== null && (
-      requiredLossNames().every((name) => degradedAnchors.includes(name)) ||
+      degradedAnchors.includes(`${activeHand}_wrist`) ||
       (lastMeasuredAt !== null && sampleTimestamp - lastMeasuredAt >= calibrationDefaults.trackingLossPauseMs)
     );
     if (bounds === null || heldEvidence === null || selectedInputLost) {

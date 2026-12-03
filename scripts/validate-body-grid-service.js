@@ -1465,24 +1465,23 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
     assert.equal(current.latestEvidence.provenance, "measured");
     assert.equal(current.latestEvidence.activeBoxingActions.includes("guard"), false, `${hand}: one real wrist cannot fake a two-hand guard`);
 
-    const held = current.latestEvidence;
     for (const at of [6500, 6750, 7000, 7250]) {
       const loss = selectedPose(hand, at, releasedChanges);
       loss.landmarks = loss.landmarks.filter((joint) => joint.name !== `${hand}_wrist`);
       current = one.processPoseSample(loss);
-      if (at < 7250) assert.equal(current.tracking.anchorsFrozen, false, `${hand}: selected loss retains existing 750ms hysteresis`);
+      assert.ok(required.filter(name => name !== `${hand}_wrist`).every(name => current.calibrationChecklist.visible[name]), "other required real joints remain visible");
+      if (at < 7250) assert.equal(current.tracking.gameplayPaused, false, `${hand}: selected-wrist pause retains existing 750ms hysteresis`);
     }
-    assert.equal(current.tracking.anchorsFrozen, true, `${hand}: sustained selected-wrist loss freezes`);
-    assert.equal(current.tracking.gameplayPaused, false);
-    assert.equal(current.tracking.freshCalibrationRequired, false);
-    assert.deepEqual(current.tracking.degradedAnchors, [`${hand}_wrist`]);
-    assert.equal(current.latestEvidence.provenance, "frozen");
-    assert.deepEqual(current.latestEvidence.anchors, held.anchors);
-    assert.deepEqual(current.latestEvidence.activeBoxingActions, []);
-    assert.deepEqual(current.latestEvidence.entries, []);
+    assert.equal(current.tracking.anchorsFrozen, false, `${hand}: sustained chosen-wrist loss cannot freeze scoring positions`);
+    assert.equal(current.tracking.gameplayPaused, true);
+    assert.equal(current.tracking.freshCalibrationRequired, true);
+    assert.equal(current.calibration.readiness, "paused_tracking");
+    assert.equal(current.latestEvidence, null);
+    assert.equal(one.getFreshEvidence(7250), null);
     current = one.processPoseSample(selectedPose(hand, 7500, releasedChanges));
-    assert.equal(current.tracking.anchorsFrozen, false, `${hand}: first real selected-wrist recovery clears freeze`);
-    assert.equal(current.latestEvidence.provenance, "measured");
+    assert.equal(current.tracking.gameplayPaused, true, `${hand}: first wrist return cannot silently resume old scoring`);
+    assert.equal(current.tracking.freshCalibrationRequired, true);
+    assert.equal(current.latestEvidence, null);
     assert.equal(current.calibration.calibrationId, `one-${hand}-1`);
 
     // Actual camera mute regression: a retained calibration/countdown must not
