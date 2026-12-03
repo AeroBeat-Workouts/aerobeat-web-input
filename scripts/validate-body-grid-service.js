@@ -1485,6 +1485,32 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
     assert.equal(current.latestEvidence.provenance, "measured");
     assert.equal(current.calibration.calibrationId, `one-${hand}-1`);
 
+    // Actual camera mute regression: a retained calibration/countdown must not
+    // keep one-hand play live after the entire measured input disappears.
+    for (const route of ["empty-measurements", "no-frames"]) {
+      const lost = createAeroBodyGridService({ calibrationIdPrefix: `lost-${hand}` });
+      lost.setActiveHand(hand);
+      for (let at = 0; at <= 2000; at += 250) lost.processPoseSample(selectedPose(hand, at));
+      for (let at = 2250; at <= 6250; at += 250) lost.processPoseSample(selectedPose(hand, at, releasedChanges));
+      const beforeLoss = lost.getSnapshot();
+      assert.equal(beforeLoss.calibration.readiness, "countdown");
+      assert.equal(beforeLoss.latestEvidence.provenance, "measured");
+      let absent;
+      for (const at of [6500, 6750, 7000, 7250]) {
+        const frame = selectedPose(hand, at, releasedChanges);
+        frame.landmarks = [];
+        absent = route === "no-frames" ? lost.advanceTime(at) : lost.processPoseSample(frame);
+      }
+      assert.equal(absent.tracking.gameplayPaused, true, `${hand}/${route}: complete input loss pauses with retained calibration`);
+      assert.equal(absent.tracking.freshCalibrationRequired, true);
+      assert.equal(absent.tracking.anchorsFrozen, false, "complete selected input loss cannot score at held positions");
+      assert.equal(absent.calibration.readiness, "paused_tracking");
+      assert.equal(absent.calibration.calibrationId, beforeLoss.calibration.calibrationId, "old ID remains display-only; safety invalidates its use");
+      assert.equal(absent.latestEvidence, null);
+      assert.equal(lost.getFreshEvidence(7250), null);
+      lost.destroy();
+    }
+
     one.setActiveHand(other);
     current = one.getSnapshot();
     assert.equal(current.tracking.freshCalibrationRequired, true, `${hand}: hand switch invalidates calibration`);

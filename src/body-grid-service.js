@@ -347,11 +347,9 @@ export function createAeroBodyGridService(options = {}) {
   }
 
   /**
-   * Full calibration invalidation: source change, manual reset, or an
-   * uncalibrated tracking loss. A CALIBRATED mid-run tracking loss never
-   * reaches this function — triggerTrackingPause routes it to
-   * enterTrackingFreeze instead, because the anchor freeze keeps the
-   * calibration, its bounds, and its latest anchors intact.
+   * Full calibration invalidation: source change, manual reset, uncalibrated
+   * tracking loss, or complete selected-hand input loss. Other calibrated
+   * mid-run loss uses enterTrackingFreeze and retains its held geometry.
    *
    * @param {string} reason
    */
@@ -466,17 +464,23 @@ export function createAeroBodyGridService(options = {}) {
   }
 
   /**
-   * The tracking-loss gate has tripped. Calibrated (bounds published and a
-   * held frame available): enter the anchor freeze instead of pausing.
-   * Uncalibrated (or no held frame): the old full-pause +
-   * fresh-calibration path, unchanged.
+   * The tracking-loss gate has tripped. Complete selected-hand input loss
+   * pauses and invalidates scoring even with calibrated bounds/held evidence.
+   * Other calibrated losses freeze; absent bounds/evidence use the existing
+   * full-pause + fresh-calibration path.
    *
    * @param {number} sampleTimestamp
    */
   function triggerTrackingPause(sampleTimestamp) {
     timestampMs = Math.max(timestampMs, sampleTimestamp);
     lossDurationMs = Math.max(calibrationDefaults.trackingLossPauseMs, lossDurationMs);
-    if (bounds === null || heldEvidence === null) {
+    // A selected-hand run cannot remain playable on a held pose when the
+    // entire camera input is gone. Keep existing partial/default freezes.
+    const selectedInputLost = activeHand !== null && (
+      requiredLossNames().every((name) => degradedAnchors.includes(name)) ||
+      (lastMeasuredAt !== null && sampleTimestamp - lastMeasuredAt >= calibrationDefaults.trackingLossPauseMs)
+    );
+    if (bounds === null || heldEvidence === null || selectedInputLost) {
       trackingPaused = true;
       // A reset/source change has already required a new T-pose. A subsequent
       // camera gap must not relabel it as ordinary loss and arm partial recovery
