@@ -1382,4 +1382,212 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
   modelService.destroy();
 }
 
-console.log("Calibrated body-grid service validation passed (including read-only calibration model).");
+// One-handed admission uses only measured selected-arm geometry. Missing inactive
+// landmarks are genuinely absent from the input, not low-confidence stand-ins.
+{
+  /** @param {"left" | "right"} hand @param {number} at @param {Parameters<typeof pose>[1]} [changes] */
+  const selectedPose = (hand, at, changes = {}) => {
+    const frame = pose(at, changes);
+    const other = hand === "left" ? "right" : "left";
+    return { ...frame, landmarks: frame.landmarks.filter((joint) => joint.name !== `${other}_elbow` && joint.name !== `${other}_wrist`) };
+  };
+  const close = (actual, expected, message) => assert.ok(Math.abs(actual - expected) < 1e-9, message);
+
+  for (const hand of /** @type {const} */ (["left", "right"])) {
+    const other = hand === "left" ? "right" : "left";
+    const required = ["nose", "left_shoulder", "right_shoulder", `${hand}_elbow`, `${hand}_wrist`];
+
+    // Every required joint still independently gates calibration, whether absent
+    // or measured below confidence. An inactive arm cannot substitute for it.
+    for (const missing of required) {
+      for (const failure of ["absent", "low-confidence"]) {
+        const gated = createAeroBodyGridService();
+        gated.setActiveHand(hand);
+        for (let at = 0; at <= 2250; at += 250) {
+          const frame = selectedPose(hand, at);
+          frame.landmarks = failure === "absent"
+            ? frame.landmarks.filter((joint) => joint.name !== missing)
+            : frame.landmarks.map((joint) => joint.name === missing ? { ...joint, confidence: .49 } : joint);
+          gated.processPoseSample(frame);
+        }
+        assert.equal(gated.getSnapshot().calibration.calibrationId, null, `${hand}: ${failure} ${missing} cannot calibrate`);
+        assert.equal(gated.getSnapshot().calibration.holdProgressMs, 0);
+        gated.destroy();
+      }
+    }
+
+    const one = createAeroBodyGridService({ calibrationIdPrefix: `one-${hand}` });
+    one.setActiveHand(hand);
+    let current;
+    for (let at = 0; at <= 1750; at += 250) current = one.processPoseSample(selectedPose(hand, at));
+    assert.equal(current.calibration.calibrationId, null, `${hand}: no early calibration`);
+    assert.equal(current.calibration.holdProgressMs, 1750);
+    assert.equal(current.calibrationChecklist.activeHand, hand);
+    assert.deepEqual(current.calibrationChecklist.requiredAnchorNames, required);
+    assert.equal(current.calibrationChecklist.visible[`${other}_elbow`], false);
+    assert.equal(current.calibrationChecklist.visible[`${other}_wrist`], false);
+    assert.ok(required.every((name) => current.calibrationChecklist.visible[name]));
+    const interpretation = one.getCalibrationModel().interpretation;
+    assert.equal(interpretation.activeHand, hand);
+    assert.deepEqual(interpretation.upperBodyAnchorNames, required);
+    assert.deepEqual(interpretation.lossDecisionAnchorNames, required);
+    one.setActiveHand(hand);
+    assert.equal(one.getSnapshot().calibration.holdProgressMs, 1750, `${hand}: same selection preserves unfinished hold`);
+    current = one.processPoseSample(selectedPose(hand, 2000));
+    assert.equal(current.calibration.calibrationId, `one-${hand}-1`, `${hand}: exactly 2000ms commits selected-arm calibration`);
+    close(current.calibration.bounds.left, .2, `${hand}: symmetric left reach`);
+    close(current.calibration.bounds.right, .8, `${hand}: symmetric right reach`);
+    close(current.calibration.bounds.top, 0, `${hand}: existing default aspect height`);
+    close(current.calibration.bounds.bottom, .8, `${hand}: existing default aspect height`);
+    for (let at = 2250; at <= 6250; at += 250) current = one.processPoseSample(selectedPose(hand, at, releasedChanges));
+    assert.equal(current.calibration.state, "calibrated");
+    assert.equal(current.tracking.allRequiredAnchorsVisible, true);
+    assert.equal(current.tracking.anchorsFrozen, false, `${hand}: missing inactive arm never freezes play`);
+    assert.equal(current.tracking.gameplayPaused, false);
+    assert.ok(current.latestEvidence && isGameplayEvidenceSnapshot(current.latestEvidence));
+    assert.equal(current.latestEvidence.provenance, "measured");
+    assert.deepEqual(current.anchors.map((anchor) => anchor.anchor).sort(), [...required].sort(), `${hand}: only five real anchors, no mirrored/fake arm`);
+    assert.ok(current.anchors.every(isBodyGridAnchorSnapshot));
+    assert.deepEqual(current.latestEvidence.anchors, current.anchors);
+
+    const beforeSame = one.getSnapshot();
+    one.setActiveHand(hand);
+    assert.deepEqual(one.getSnapshot(), beforeSame, `${hand}: same selection preserves valid generation, evidence and readiness`);
+
+    // Face-adjacent selected wrist must not dereference a missing other wrist or
+    // manufacture the existing two-hand semantic guard.
+    assert.doesNotThrow(() => {
+      current = one.processPoseSample(selectedPose(hand, 6300, {
+        ...releasedChanges,
+        [`${hand}_wrist`]: { x: hand === "left" ? .54 : .46, y: .34 }
+      }));
+    }, `${hand}: absent other wrist cannot throw in guard detection`);
+    assert.equal(current.latestEvidence.provenance, "measured");
+    assert.equal(current.latestEvidence.activeBoxingActions.includes("guard"), false, `${hand}: one real wrist cannot fake a two-hand guard`);
+
+    const held = current.latestEvidence;
+    for (const at of [6500, 6750, 7000, 7250]) {
+      const loss = selectedPose(hand, at, releasedChanges);
+      loss.landmarks = loss.landmarks.filter((joint) => joint.name !== `${hand}_wrist`);
+      current = one.processPoseSample(loss);
+      if (at < 7250) assert.equal(current.tracking.anchorsFrozen, false, `${hand}: selected loss retains existing 750ms hysteresis`);
+    }
+    assert.equal(current.tracking.anchorsFrozen, true, `${hand}: sustained selected-wrist loss freezes`);
+    assert.equal(current.tracking.gameplayPaused, false);
+    assert.equal(current.tracking.freshCalibrationRequired, false);
+    assert.deepEqual(current.tracking.degradedAnchors, [`${hand}_wrist`]);
+    assert.equal(current.latestEvidence.provenance, "frozen");
+    assert.deepEqual(current.latestEvidence.anchors, held.anchors);
+    assert.deepEqual(current.latestEvidence.activeBoxingActions, []);
+    assert.deepEqual(current.latestEvidence.entries, []);
+    current = one.processPoseSample(selectedPose(hand, 7500, releasedChanges));
+    assert.equal(current.tracking.anchorsFrozen, false, `${hand}: first real selected-wrist recovery clears freeze`);
+    assert.equal(current.latestEvidence.provenance, "measured");
+    assert.equal(current.calibration.calibrationId, `one-${hand}-1`);
+
+    one.setActiveHand(other);
+    current = one.getSnapshot();
+    assert.equal(current.tracking.freshCalibrationRequired, true, `${hand}: hand switch invalidates calibration`);
+    assert.equal(current.latestEvidence, null, `${hand}: hand switch drops old-hand evidence`);
+    assert.equal(one.getFreshEvidence(7500), null);
+    assert.equal(current.calibration.holdProgressMs, 0);
+    for (let at = 7750; at <= 9500; at += 250) {
+      current = one.processPoseSample(selectedPose(other, at));
+      assert.equal(current.tracking.freshCalibrationRequired, true, `${hand}: switched hand needs its full new hold`);
+      assert.equal(current.latestEvidence, null);
+    }
+    current = one.processPoseSample(selectedPose(other, 9750));
+    assert.equal(current.calibration.calibrationId, `one-${hand}-2`, `${hand}: switched hand commits a new generation`);
+    assert.equal(current.tracking.freshCalibrationRequired, false);
+    current = one.processPoseSample(selectedPose(other, 10000, releasedChanges));
+    assert.equal(current.latestEvidence?.calibrationId, `one-${hand}-2`);
+
+    one.setActiveHand(null);
+    assert.equal(one.getSnapshot().latestEvidence, null, "returning to both hands clears selected-hand evidence");
+    for (let at = 10250; at <= 12500; at += 250) current = one.processPoseSample(selectedPose(other, at));
+    assert.equal(current.tracking.freshCalibrationRequired, true, "null restores all seven required anchors");
+    assert.equal(current.calibration.holdProgressMs, 0);
+    for (let at = 12750; at <= 14750; at += 250) current = one.processPoseSample(pose(at));
+    assert.equal(current.calibration.calibrationId, `one-${hand}-3`, "seven measured anchors restore default calibration");
+    current = one.processPoseSample(pose(15000, releasedChanges));
+    assert.equal(current.latestEvidence?.anchors.length, 7);
+    one.destroy();
+
+    // Switch during an unfinished first hold: elapsed time from the previous
+    // arm must never count toward the new arm's generation.
+    const partial = createAeroBodyGridService({ calibrationIdPrefix: `partial-${hand}` });
+    partial.setActiveHand(hand);
+    for (let at = 0; at <= 1750; at += 250) partial.processPoseSample(selectedPose(hand, at));
+    partial.setActiveHand(other);
+    assert.equal(partial.getSnapshot().calibration.holdProgressMs, 0);
+    for (let at = 2000; at <= 3750; at += 250) partial.processPoseSample(selectedPose(other, at));
+    assert.equal(partial.getSnapshot().calibration.calibrationId, null, "switch cannot reuse previous arm hold samples");
+    assert.equal(partial.processPoseSample(selectedPose(other, 4000)).calibration.calibrationId, `partial-${hand}-1`);
+    partial.destroy();
+
+    // Off-center shoulders and unequal reach distinguish real measured center
+    // from a viewport midpoint or an invented inactive wrist. Padding and source
+    // aspect retain their existing definitions.
+    const geometry = createAeroBodyGridService({ sourceAspectRatio: 1.25, padding: { left: .1, right: .2, top: .25, bottom: .5 } });
+    geometry.setActiveHand(hand);
+    const shifted = {
+      left_shoulder: { x: .65, y: .45 }, right_shoulder: { x: .45, y: .45 },
+      left_elbow: { x: .775, y: .45 }, left_wrist: { x: .9, y: .45 },
+      right_elbow: { x: .3, y: .45 }, right_wrist: { x: .15, y: .45 }
+    };
+    for (let at = 0; at <= 2000; at += 250) current = geometry.processPoseSample(selectedPose(hand, at, shifted));
+    assert.ok(current.calibration.bounds, `${hand}: shifted measured reach calibrates`);
+    const width = hand === "left" ? .7 : .8;
+    const height = width * 1.25 * 3 / 4;
+    close(current.calibration.bounds.left, .45 - width * .6, `${hand}: left padding around measured shoulder center`);
+    close(current.calibration.bounds.right, .45 + width * .7, `${hand}: right padding around measured shoulder center`);
+    close(current.calibration.bounds.top, .45 - height * .75, `${hand}: aspect-aware top padding`);
+    close(current.calibration.bounds.bottom, .45 + height, `${hand}: aspect-aware bottom padding`);
+    // The selected elbow joins the one-hand loss set (unlike the default
+    // two-hand loss set). It keeps the same sustained-loss/recovery semantics.
+    for (let at = 2250; at <= 6250; at += 250) current = geometry.processPoseSample(selectedPose(hand, at, releasedChanges));
+    const beforeElbowLoss = current.latestEvidence;
+    assert.ok(beforeElbowLoss);
+    const beforeElbowId = current.calibration.calibrationId;
+    for (const at of [6500, 6750, 7000, 7250]) {
+      const loss = selectedPose(hand, at, releasedChanges);
+      loss.landmarks = loss.landmarks.filter((joint) => joint.name !== `${hand}_elbow`);
+      current = geometry.processPoseSample(loss);
+      if (at < 7250) assert.equal(current.tracking.anchorsFrozen, false, `${hand}: elbow loss retains 750ms hysteresis`);
+    }
+    assert.equal(current.tracking.anchorsFrozen, true, `${hand}: sustained selected-elbow loss freezes`);
+    assert.deepEqual(current.tracking.degradedAnchors, [`${hand}_elbow`]);
+    assert.equal(current.tracking.gameplayPaused, false);
+    assert.equal(current.tracking.freshCalibrationRequired, false);
+    assert.equal(current.latestEvidence.provenance, "frozen");
+    assert.deepEqual(current.latestEvidence.anchors, beforeElbowLoss.anchors);
+    assert.deepEqual(current.latestEvidence.activeBoxingActions, []);
+    assert.deepEqual(current.latestEvidence.entries, []);
+    current = geometry.processPoseSample(selectedPose(hand, 7500, releasedChanges));
+    assert.equal(current.tracking.anchorsFrozen, false, `${hand}: first measured elbow recovery clears freeze`);
+    assert.deepEqual(current.tracking.degradedAnchors, []);
+    assert.equal(current.latestEvidence.provenance, "measured");
+    assert.equal(current.calibration.calibrationId, beforeElbowId);
+    geometry.destroy();
+  }
+
+  const unchanged = createAeroBodyGridService();
+  const defaultSnapshot = unchanged.getSnapshot();
+  unchanged.setActiveHand(null);
+  assert.deepEqual(unchanged.getSnapshot(), defaultSnapshot, "default null selection is idempotent");
+  assert.equal(defaultSnapshot.calibrationChecklist.activeHand, null);
+  assert.deepEqual(defaultSnapshot.calibrationChecklist.requiredAnchorNames, names);
+  assert.equal(unchanged.getCalibrationModel().interpretation.activeHand, null);
+  assert.deepEqual(unchanged.getCalibrationModel().interpretation.upperBodyAnchorNames, names);
+  assert.deepEqual(unchanged.getCalibrationModel().interpretation.lossDecisionAnchorNames, ["nose", "left_wrist", "right_wrist"]);
+  for (const invalid of ["both", "LEFT", "", undefined, 0, {}]) {
+    // Exercise malformed runtime callers, beyond the typed public selector.
+    assert.throws(() => Reflect.apply(unchanged.setActiveHand, unchanged, [invalid]), TypeError);
+    assert.deepEqual(unchanged.getSnapshot(), defaultSnapshot, "invalid selector cannot mutate state");
+  }
+  for (let at = 0; at <= 2250; at += 250) unchanged.processPoseSample(selectedPose("left", at));
+  assert.equal(unchanged.getSnapshot().calibration.calibrationId, null, "default null cannot calibrate from one arm");
+  unchanged.destroy();
+}
+
+console.log("Calibrated body-grid service validation passed (including read-only calibration model and selected-hand regressions).");

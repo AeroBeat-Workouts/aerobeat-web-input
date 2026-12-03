@@ -100,7 +100,7 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  * @property {AeroGameplayEvidenceSnapshot | null} latestEvidence Latest evidence: the most recent measured frame, or — while `tracking.anchorsFrozen` is true — the held last-measured frame republished under `provenance:"frozen"` with an incrementing `frozenTickId`.
  * @property {InternalMeasuredKneeVisualPose | null} latestKneeVisualPose Current calibrated measured hip/knee geometry for display only; never scoring evidence.
  * @property {number | null} calibratedShoulderWorldY Average T-pose shoulder height projected into judge/world Y; retained with the current calibration generation.
- * @property {Readonly<{kneesRequired:boolean,measuredAt:number|null,visible:Readonly<Record<string,boolean>>,armsLevel:boolean,elbowsStraight:boolean,validSpan:boolean,qualified:boolean}>} calibrationChecklist Current measured-frame calibration conditions; never scoring evidence.
+ * @property {Readonly<{activeHand:"left"|"right"|null,requiredAnchorNames:readonly string[],kneesRequired:boolean,measuredAt:number|null,visible:Readonly<Record<string,boolean>>,armsLevel:boolean,elbowsStraight:boolean,validSpan:boolean,qualified:boolean}>} calibrationChecklist Current measured-frame calibration conditions; never scoring evidence.
  * @property {readonly AeroStraightQualificationSnapshot[]} straightQualifications Measured continuity state.
  * @property {boolean} retainedGeometryDimmed Whether retained geometry must be displayed dimmed.
  * @property {boolean} countdownFrozen Whether tracking safety freezes countdown time.
@@ -129,7 +129,7 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  * @property {number | null} calibratedShoulderWorldY Averaged shoulder in judge/world Y.
  * @property {Readonly<import("@aerobeat/web-contracts").AeroGridDescriptor>} grid Body grid.
  * @property {Readonly<import("@aerobeat/web-contracts").AeroGridDescriptor>} subgrid Body subgrid.
- * @property {Readonly<{padding:Readonly<AeroBodyGridPadding>,hysteresisRatio:number,directionHistoryWindowMs:number,directionMinimumMagnitude:number,calibrationDefaults:typeof calibrationDefaults,trackingLossHysteresisConsecutiveFails:number,recoveryHoldMs:number,lossDecisionAnchorNames:readonly AeroUpperBodyAnchorName[],upperBodyAnchorNames:readonly AeroUpperBodyAnchorName[],checkpointFreshnessMs:number,straightQualificationMs:number,straightContinuityGapMs:number,minimumParallaxHeadroom:number,kneeVisibilityRequired:boolean,midGameRecalibrationEnabled:boolean}>} interpretation Actual normalized tuning and calibration/tracking defaults; no prediction or gameplay authority.
+ * @property {Readonly<{padding:Readonly<AeroBodyGridPadding>,hysteresisRatio:number,directionHistoryWindowMs:number,directionMinimumMagnitude:number,calibrationDefaults:typeof calibrationDefaults,trackingLossHysteresisConsecutiveFails:number,recoveryHoldMs:number,lossDecisionAnchorNames:readonly AeroUpperBodyAnchorName[],upperBodyAnchorNames:readonly AeroUpperBodyAnchorName[],checkpointFreshnessMs:number,straightQualificationMs:number,straightContinuityGapMs:number,minimumParallaxHeadroom:number,activeHand:"left"|"right"|null,kneeVisibilityRequired:boolean,midGameRecalibrationEnabled:boolean}>} interpretation Actual normalized tuning and calibration/tracking defaults; no prediction or gameplay authority.
  */
 
 /**
@@ -138,6 +138,7 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  * @property {(sample: AeroPoseRoutingSample | NormalizedPoseFrame, context?: AeroBodyGridSampleContext) => AeroBodyGridServiceSnapshot} processPoseSample Process one measured or explicitly predicted sample.
  * @property {(timestampMs: number) => AeroBodyGridServiceSnapshot} advanceTime Detect no-frame tracking loss without inventing pose evidence. While the anchors are frozen, also ticks the held-evidence publication (new frozenTickId) without touching the anchors.
  * @property {(reason?: string) => AeroBodyGridServiceSnapshot} resetCalibration Explicitly invalidate and retain dim geometry pending replacement.
+ * @property {(hand:"left" | "right" | null) => AeroBodyGridServiceSnapshot} setActiveHand Select measured arm requirements; changes invalidate calibration and evidence. Null requires both arms.
  * @property {(required:boolean) => AeroBodyGridServiceSnapshot} setKneeVisibilityRequired Restart an in-progress hold when the active calibration mode changes.
  * @property {(timestampMs: number, maximumAgeMs?: number) => AeroGameplayEvidenceSnapshot | null} getFreshEvidence Return current measured evidence only when safe and fresh.
  * @property {() => readonly AeroGameplayEvidenceSnapshot[]} getEvidenceHistory Return bounded immutable measured history.
@@ -238,7 +239,11 @@ export function createAeroBodyGridService(options = {}) {
   const recoveryHoldMsContract = recoveryHoldMs;
   let allRequiredAnchorsVisible = false;
   let kneeVisibilityRequired = false;
-  let calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null);
+  /** @type {"left" | "right" | null} */
+  let activeHand = null;
+  const requiredUpperBodyNames = () => activeHand === null ? upperBodyAnchorNames : selectedArmAnchorNames(activeHand);
+  const requiredLossNames = () => activeHand === null ? lossDecisionAnchorNames : selectedArmAnchorNames(activeHand);
+  let calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null, activeHand);
   let trackingPaused = false;
   let freshCalibrationRequired = true;
   // Mid-game T-pose recalibration gesture gate. The assembly disables this while
@@ -411,7 +416,7 @@ export function createAeroBodyGridService(options = {}) {
       latestAnchors = heldEvidence.anchors;
     }
     if (degradedAnchors.length === 0) {
-      degradedAnchors = [...lossDecisionAnchorNames];
+      degradedAnchors = [...requiredLossNames()];
     }
   }
 
@@ -582,9 +587,9 @@ export function createAeroBodyGridService(options = {}) {
     }
 
     const landmarks = measuredLandmarkMap(sample);
-    calibrationChecklist = calibrationStatus(landmarks, kneeVisibilityRequired, sample.measurementTimestampMs);
-    const lossAnchorsVisible = lossDecisionAnchorNames.every((name) => (landmarks.get(name)?.confidence ?? 0) >= calibrationDefaults.requiredConfidence);
-    allRequiredAnchorsVisible = lossAnchorsVisible && upperBodyAnchorNames.every((name) => (landmarks.get(name)?.confidence ?? 0) >= calibrationDefaults.requiredConfidence);
+    calibrationChecklist = calibrationStatus(landmarks, kneeVisibilityRequired, sample.measurementTimestampMs, activeHand);
+    const lossAnchorsVisible = requiredLossNames().every((name) => (landmarks.get(name)?.confidence ?? 0) >= calibrationDefaults.requiredConfidence);
+    allRequiredAnchorsVisible = lossAnchorsVisible && requiredUpperBodyNames().every((name) => (landmarks.get(name)?.confidence ?? 0) >= calibrationDefaults.requiredConfidence);
     if (lossAnchorsVisible) {
       // Passing sample: reset the consecutive-fail counter and the 750 ms clock.
       lossStartedAt = null;
@@ -603,7 +608,7 @@ export function createAeroBodyGridService(options = {}) {
       // The per-anchor degraded set tracks the latest measured frame even
       // before the freeze latches, so the per-marker dim shows the dropout
       // as it happens; an anchor leaves the set when it passes again.
-      degradedAnchors = degradedSetFromLandmarks(landmarks);
+      degradedAnchors = degradedSetFromLandmarks(landmarks, requiredLossNames());
       lossConsecutiveFails += 1;
       lossStartedAt ??= sample.measurementTimestampMs;
       lossDurationMs = Math.max(0, sample.measurementTimestampMs - lossStartedAt);
@@ -660,7 +665,7 @@ export function createAeroBodyGridService(options = {}) {
     // calibration generation that would pause the game.
     const midGameGestureBlocked = ordinaryHealthyRefire && !midGameRecalibrationEnabled;
     const qualified = !midGameGestureBlocked && calibrationChecklist.qualified &&
-      (!ordinaryHealthyRefire || wristsInsideCalibratedBounds(landmarks, bounds));
+      (!ordinaryHealthyRefire || wristsInsideCalibratedBounds(landmarks, bounds, activeHand));
     if (calibrationId !== null && !releaseObserved && !qualified) {
       releaseObserved = true;
       recoveryReleaseSatisfied = false;
@@ -731,7 +736,7 @@ export function createAeroBodyGridService(options = {}) {
       return;
     }
     const averaged = averageLandmarks(holdFrames);
-    const nextGeometry = calibratedGeometry(averaged, sourceAspect, padding);
+    const nextGeometry = calibratedGeometry(averaged, sourceAspect, padding, activeHand);
     if (nextGeometry === null) {
       holdStartedAt = null;
       holdFrames = [];
@@ -1121,7 +1126,7 @@ export function createAeroBodyGridService(options = {}) {
     // idle ticks never add hold samples or refresh the checklist timestamp.
     if (lastMeasuredAt === null || nextTimestamp - lastMeasuredAt >= calibrationDefaults.trackingLossPauseMs) {
       allRequiredAnchorsVisible = false;
-      calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null);
+      calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null, activeHand);
       holdStartedAt = null;
       holdFrames = [];
       if (calibrationState === "holding") calibrationState = "uncalibrated";
@@ -1162,7 +1167,7 @@ export function createAeroBodyGridService(options = {}) {
     }
     trackingPaused = true;
     invalidateCalibration(reason);
-    calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null);
+    calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null, activeHand);
     return publish();
   }
 
@@ -1191,7 +1196,7 @@ export function createAeroBodyGridService(options = {}) {
     heldEvidence = null;
     latestEvidence = null;
     latestKneeVisualPose = null;
-    calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null);
+    calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null, activeHand);
     latestMeasuredNoseParallax = null;
     baselineNose = null;
     calibratedShoulderWorldY = null;
@@ -1251,8 +1256,9 @@ export function createAeroBodyGridService(options = {}) {
         calibrationDefaults: { ...calibrationDefaults },
         trackingLossHysteresisConsecutiveFails,
         recoveryHoldMs,
-        lossDecisionAnchorNames: [...lossDecisionAnchorNames],
-        upperBodyAnchorNames: [...upperBodyAnchorNames],
+        lossDecisionAnchorNames: [...requiredLossNames()],
+        upperBodyAnchorNames: [...requiredUpperBodyNames()],
+        activeHand,
         checkpointFreshnessMs: prototypeJudgementDefaults.checkpointFreshnessMs,
         straightQualificationMs: prototypeJudgementDefaults.straightQualificationMs,
         straightContinuityGapMs: prototypeJudgementDefaults.straightContinuityGapMs,
@@ -1268,13 +1274,24 @@ export function createAeroBodyGridService(options = {}) {
     processPoseSample,
     advanceTime,
     resetCalibration,
+    /** @param {"left" | "right" | null} hand */
+    setActiveHand(hand) {
+      if (hand !== null && hand !== "left" && hand !== "right") throw new TypeError("Active hand must be left, right or null");
+      if (destroyed || activeHand === hand) return latestSnapshot;
+      activeHand = hand;
+      trackingPaused = calibrationId !== null;
+      invalidateCalibration("active_hand_changed");
+      allRequiredAnchorsVisible = false;
+      calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null, activeHand);
+      return publish();
+    },
     setKneeVisibilityRequired(required) {
       if (destroyed || kneeVisibilityRequired === required) return latestSnapshot;
       if (typeof required !== "boolean") throw new TypeError("Knee calibration requirement must be boolean");
       kneeVisibilityRequired = required;
       holdStartedAt = null;
       holdFrames = [];
-      calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null);
+      calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null, activeHand);
       if (calibrationState === "holding") calibrationState = "uncalibrated";
       else if (calibrationState === "recalibrating" && !freshCalibrationRequired) calibrationState = "calibrated";
       return publish();
@@ -1364,13 +1381,14 @@ function normalizeSample(input) {
  * loss-decision anchor passes the confidence gate.
  *
  * @param {Map<string, NormalizedPoseLandmark> | null} landmarks
+ * @param {readonly AeroUpperBodyAnchorName[]} requiredNames
  * @returns {AeroUpperBodyAnchorName[]}
  */
-function degradedSetFromLandmarks(landmarks) {
+function degradedSetFromLandmarks(landmarks, requiredNames) {
   if (landmarks === null) {
     return [];
   }
-  return lossDecisionAnchorNames.filter((name) => (landmarks.get(name)?.confidence ?? 0) < calibrationDefaults.requiredConfidence);
+  return requiredNames.filter((name) => (landmarks.get(name)?.confidence ?? 0) < calibrationDefaults.requiredConfidence);
 }
 
 /**
@@ -1480,14 +1498,20 @@ function measuredLandmarkMap(sample) {
   return map;
 }
 
+/** @param {"left" | "right"} hand @returns {readonly AeroUpperBodyAnchorName[]} */
+function selectedArmAnchorNames(hand) {
+  return ["nose", "left_shoulder", "right_shoulder", `${hand}_elbow`, `${hand}_wrist`];
+}
+
 /**
  * Read-only current measured-frame checklist. Calibration consumes this same
  * result, so displayed conditions never disagree with the T-pose hold gate.
  * @param {Map<string, NormalizedPoseLandmark> | null} landmarks
  * @param {boolean} kneesRequired
  * @param {number | null} measuredAt
+ * @param {"left" | "right" | null} activeHand
  */
-function calibrationStatus(landmarks, kneesRequired, measuredAt) {
+function calibrationStatus(landmarks, kneesRequired, measuredAt, activeHand = null) {
   const visible = Object.fromEntries(calibrationVisibilityNames.map((name) => [name, (landmarks?.get(name)?.confidence ?? 0) >= calibrationDefaults.requiredConfidence]));
   const leftShoulder = landmarks?.get("left_shoulder");
   const rightShoulder = landmarks?.get("right_shoulder");
@@ -1496,6 +1520,24 @@ function calibrationStatus(landmarks, kneesRequired, measuredAt) {
   const leftWrist = landmarks?.get("left_wrist");
   const rightWrist = landmarks?.get("right_wrist");
   const shoulderWidth = leftShoulder && rightShoulder ? distance(leftShoulder, rightShoulder) : 0;
+  if (activeHand !== null) {
+    const shoulder = landmarks?.get(`${activeHand}_shoulder`);
+    const elbow = landmarks?.get(`${activeHand}_elbow`);
+    const wrist = landmarks?.get(`${activeHand}_wrist`);
+    const centerX = leftShoulder && rightShoulder ? (leftShoulder.x + rightShoulder.x) / 2 : 0;
+    const validSpan = Boolean(shoulderWidth > Number.EPSILON && wrist && Math.abs(wrist.x - centerX) > Number.EPSILON);
+    const armsLevel = Boolean(validSpan && shoulder && elbow && wrist && [
+      Math.abs(wrist.y - shoulder.y) / shoulderWidth,
+      Math.abs(elbow.y - shoulder.y) / shoulderWidth
+    ].every((ratio) => ratio <= calibrationDefaults.wristElbowVerticalRatio));
+    const elbowsStraight = Boolean(validSpan && shoulder && elbow && wrist &&
+      angleDegrees(shoulder, elbow, wrist) >= calibrationDefaults.minimumElbowAngleDeg);
+    const requiredAnchorNames = [...selectedArmAnchorNames(activeHand), ...(kneesRequired ? ["left_knee", "right_knee"] : [])];
+    const requiredVisible = requiredAnchorNames.every((name) => visible[name]);
+    return Object.freeze({ activeHand, requiredAnchorNames: Object.freeze(requiredAnchorNames), kneesRequired, measuredAt,
+      visible: Object.freeze(visible), armsLevel, elbowsStraight, validSpan,
+      qualified: Boolean(requiredVisible && armsLevel && elbowsStraight) });
+  }
   const validSpan = shoulderWidth > Number.EPSILON && leftWrist && rightWrist
     ? Math.abs(leftWrist.x - rightWrist.x) > Number.EPSILON : false;
   const armsLevel = Boolean(validSpan && leftElbow && rightElbow && [
@@ -1509,16 +1551,16 @@ function calibrationStatus(landmarks, kneesRequired, measuredAt) {
     angleDegrees(rightShoulder, rightElbow, rightWrist) >= calibrationDefaults.minimumElbowAngleDeg);
   const requiredVisible = upperBodyAnchorNames.every((name) => visible[name]) &&
     (!kneesRequired || (visible.left_knee && visible.right_knee));
-  return Object.freeze({ kneesRequired, measuredAt, visible: Object.freeze(visible), armsLevel, elbowsStraight,
+  return Object.freeze({ activeHand, requiredAnchorNames: Object.freeze([...upperBodyAnchorNames, ...(kneesRequired ? ["left_knee", "right_knee"] : [])]), kneesRequired, measuredAt, visible: Object.freeze(visible), armsLevel, elbowsStraight,
     validSpan: Boolean(validSpan), qualified: Boolean(requiredVisible && armsLevel && elbowsStraight) });
 }
 
-/** @param {Map<string, NormalizedPoseLandmark>} landmarks @param {AeroCalibratedBounds | null} activeBounds */
-function wristsInsideCalibratedBounds(landmarks, activeBounds) {
+/** @param {Map<string, NormalizedPoseLandmark>} landmarks @param {AeroCalibratedBounds | null} activeBounds @param {"left" | "right" | null} activeHand */
+function wristsInsideCalibratedBounds(landmarks, activeBounds, activeHand) {
   if (activeBounds === null) {
     return false;
   }
-  return ["left_wrist", "right_wrist"].every((name) => {
+  return (activeHand === null ? ["left_wrist", "right_wrist"] : [`${activeHand}_wrist`]).every((name) => {
     const wrist = landmarks.get(name);
     if (!wrist) {
       return false;
@@ -1552,27 +1594,37 @@ function averageLandmarks(frames) {
   return averaged;
 }
 
-/** @param {Map<string, NormalizedPoseLandmark>} landmarks @param {number} aspect @param {AeroBodyGridPadding} padding */
-function calibratedGeometry(landmarks, aspect, padding) {
+/** @param {Map<string, NormalizedPoseLandmark>} landmarks @param {number} aspect @param {AeroBodyGridPadding} padding @param {"left" | "right" | null} activeHand */
+function calibratedGeometry(landmarks, aspect, padding, activeHand) {
   const leftWrist = landmarks.get("left_wrist");
   const rightWrist = landmarks.get("right_wrist");
   const leftShoulder = landmarks.get("left_shoulder");
   const rightShoulder = landmarks.get("right_shoulder");
   const nose = landmarks.get("nose");
-  if (!leftWrist || !rightWrist || !leftShoulder || !rightShoulder || !nose) {
+  const selectedWrist = activeHand === null ? null : landmarks.get(`${activeHand}_wrist`);
+  if (!leftShoulder || !rightShoulder || !nose ||
+      (activeHand === null ? !leftWrist || !rightWrist : !selectedWrist)) {
     return null;
   }
-  const athleteLeftWrist = cameraPreviewToAthlete(leftWrist);
-  const athleteRightWrist = cameraPreviewToAthlete(rightWrist);
   const athleteLeftShoulder = cameraPreviewToAthlete(leftShoulder);
   const athleteRightShoulder = cameraPreviewToAthlete(rightShoulder);
   const athleteNose = cameraPreviewToAthlete(nose);
-  const baseWidth = Math.abs(athleteLeftWrist.x - athleteRightWrist.x);
+  const shoulderCenterX = (athleteLeftShoulder.x + athleteRightShoulder.x) / 2;
+  // Infer a grid extent only. Never insert a mirrored wrist into measured data.
+  let wristXs;
+  if (activeHand === null && leftWrist && rightWrist) {
+    wristXs = [cameraPreviewToAthlete(leftWrist).x, cameraPreviewToAthlete(rightWrist).x];
+  } else if (selectedWrist) {
+    wristXs = [shoulderCenterX, cameraPreviewToAthlete(selectedWrist).x];
+  } else {
+    return null;
+  }
+  const baseWidth = Math.abs(wristXs[0] - wristXs[1]) * (activeHand === null ? 1 : 2);
   const baseHeight = baseWidth * aspect * (athleteBodyGrid4x3.rows / athleteBodyGrid4x3.columns);
   if (!(baseWidth > Number.EPSILON) || !(baseHeight > Number.EPSILON)) {
     return null;
   }
-  const centerX = (athleteLeftWrist.x + athleteRightWrist.x) / 2;
+  const centerX = activeHand === null ? (wristXs[0] + wristXs[1]) / 2 : shoulderCenterX;
   const centerY = (athleteLeftShoulder.y + athleteRightShoulder.y) / 2;
   const bounds = {
     left: centerX - baseWidth / 2 - baseWidth * padding.left,
