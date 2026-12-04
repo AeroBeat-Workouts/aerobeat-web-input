@@ -1266,6 +1266,7 @@ assert.equal(service.getEvidenceHistory().length, 0);
   assert.equal(model.bounds, null);
   assert.equal(model.normalizedNoseBaseline, null);
   assert.equal(model.calibratedShoulderWorldY, null);
+  assert.equal(model.calibratedArmMetrics, null);
   assert.equal(model.freshCalibrationRequired, true);
   assert.equal(model.retainedGeometryDimmed, false, "no geometry is invented before calibration");
   assert.deepEqual(model.interpretation.padding, { left: .1, right: .2, top: .25, bottom: .5 });
@@ -1368,6 +1369,7 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
   assert.equal(after.calibrationId, before.calibrationId);
   assert.deepEqual(after.bounds, before.bounds);
   assert.deepEqual(after.normalizedNoseBaseline, before.normalizedNoseBaseline);
+  assert.deepEqual(after.calibratedArmMetrics, before.calibratedArmMetrics, "source/mirror/aspect changes retain stale metrics under existing invalidity flags");
   for (let t = 2750; t <= 4750; t += 250) {
     modelService.processPoseSample(pose(t, {}, { sourceId: changed.sourceId, mirrored: changed.mirrored }), kind === "aspect" ? { sourceAspectRatio: 4 / 3 } : kind === "media" ? { sourceChangeId: "media-b" } : {});
   }
@@ -1380,6 +1382,40 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
   assert.ok(Math.abs(replaced.normalizedNoseBaseline.y - (.3 - replaced.bounds.top) / (replaced.bounds.bottom - replaced.bounds.top)) < 1e-12);
   if (kind === "aspect") assert.notDeepEqual(replaced.bounds, before.bounds, "replacement geometry uses the new aspect");
   modelService.destroy();
+}
+
+// Arm spans are committed from the qualified averaged hold, never live wrists.
+{
+  const metricsService = createAeroBodyGridService({ sourceAspectRatio: 4 / 3, padding: { left: .1, right: .2, top: .25, bottom: .5 } });
+  assert.equal(metricsService.getCalibrationModel().calibratedArmMetrics, null);
+  for (let index = 0; index <= 8; index++) {
+    const frame = pose(index * 250, {
+      nose: { x: .55, y: .35 }, left_shoulder: { x: .65, y: .45 }, right_shoulder: { x: .45, y: .45 },
+      left_elbow: { x: .75, y: .45 }, right_elbow: { x: .35, y: .45 },
+      left_wrist: { x: .85 + index * .005, y: .45 + index * .005 }, right_wrist: { x: .25, y: .45 }
+    });
+    metricsService.processPoseSample(frame);
+    if (index < 8) assert.equal(metricsService.getCalibrationModel().calibratedArmMetrics, null, "no metrics before a successful commit");
+    frame.landmarks[5].x = 0; // Caller mutation cannot change the stored hold.
+  }
+  const committed = metricsService.getCalibrationModel(), metrics = committed.calibratedArmMetrics;
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} ~= ${expected}`);
+  assert.equal(metrics.activeHand, null);
+  near(metrics.shoulderWidthWorldUnits, 4 * .2 / (.62 * 1.3));
+  near(metrics.shoulderToWristWorldUnits.left, Math.hypot(4 * .22 / (.62 * 1.3), 3 * .02 / (.62 * 1.75)));
+  near(metrics.shoulderToWristWorldUnits.right, 4 * .2 / (.62 * 1.3));
+  assert.ok(Object.isFrozen(metrics) && Object.isFrozen(metrics.shoulderToWristWorldUnits));
+  assert.throws(() => { metrics.shoulderToWristWorldUnits.left = 99; }, TypeError);
+  metricsService.processPoseSample(pose(2250, releasedChanges));
+  assert.deepEqual(metricsService.getCalibrationModel().calibratedArmMetrics, metrics, "wandering wrists cannot change committed metrics");
+  metricsService.resetCalibration("new-metrics");
+  assert.deepEqual(metricsService.getCalibrationModel().calibratedArmMetrics, metrics, "reset retains dim committed metrics");
+  calibrate(metricsService, 2500, { sourceAspectRatio: 4 / 3 });
+  const replacement = metricsService.getCalibrationModel();
+  assert.notEqual(replacement.calibrationId, committed.calibrationId);
+  assert.notDeepEqual(replacement.calibratedArmMetrics, metrics, "new measured generation atomically replaces spans");
+  metricsService.destroy();
+  assert.equal(metricsService.getCalibrationModel().calibratedArmMetrics, null);
 }
 
 // One-handed admission uses only measured selected-arm geometry. Missing inactive
@@ -1439,6 +1475,11 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
     close(current.calibration.bounds.right, .8, `${hand}: symmetric right reach`);
     close(current.calibration.bounds.top, 0, `${hand}: existing default aspect height`);
     close(current.calibration.bounds.bottom, .8, `${hand}: existing default aspect height`);
+    const committedArm = one.getCalibrationModel().calibratedArmMetrics;
+    assert.equal(committedArm.activeHand, hand);
+    close(committedArm.shoulderWidthWorldUnits, 4 / 3, `${hand}: measured shoulders projected through bounds`);
+    close(committedArm.shoulderToWristWorldUnits[hand], 4 / 3, `${hand}: only actual required arm measured`);
+    assert.equal(committedArm.shoulderToWristWorldUnits[other], null, "absent inactive arm is never invented");
     for (let at = 2250; at <= 6250; at += 250) current = one.processPoseSample(selectedPose(hand, at, releasedChanges));
     assert.equal(current.calibration.state, "calibrated");
     assert.equal(current.tracking.allRequiredAnchorsVisible, true);
@@ -1513,6 +1554,8 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
     one.setActiveHand(other);
     current = one.getSnapshot();
     assert.equal(current.tracking.freshCalibrationRequired, true, `${hand}: hand switch invalidates calibration`);
+    assert.equal(one.getCalibrationModel().calibratedArmMetrics.activeHand, hand, "retained metrics identify OLD committed hand, not newly selected hand");
+    assert.deepEqual(one.getCalibrationModel().calibratedArmMetrics, committedArm);
     assert.equal(current.latestEvidence, null, `${hand}: hand switch drops old-hand evidence`);
     assert.equal(one.getFreshEvidence(7500), null);
     assert.equal(current.calibration.holdProgressMs, 0);
@@ -1524,6 +1567,8 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
     current = one.processPoseSample(selectedPose(other, 9750));
     assert.equal(current.calibration.calibrationId, `one-${hand}-2`, `${hand}: switched hand commits a new generation`);
     assert.equal(current.tracking.freshCalibrationRequired, false);
+    assert.equal(one.getCalibrationModel().calibratedArmMetrics.activeHand, other);
+    assert.equal(one.getCalibrationModel().calibratedArmMetrics.shoulderToWristWorldUnits[hand], null);
     current = one.processPoseSample(selectedPose(other, 10000, releasedChanges));
     assert.equal(current.latestEvidence?.calibrationId, `one-${hand}-2`);
 
@@ -1560,7 +1605,7 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
       left_elbow: { x: .775, y: .45 }, left_wrist: { x: .9, y: .45 },
       right_elbow: { x: .3, y: .45 }, right_wrist: { x: .15, y: .45 }
     };
-    for (let at = 0; at <= 2000; at += 250) current = geometry.processPoseSample(selectedPose(hand, at, shifted));
+    for (let at = 0; at <= 2000; at += 250) current = geometry.processPoseSample(pose(at, shifted));
     assert.ok(current.calibration.bounds, `${hand}: shifted measured reach calibrates`);
     const width = hand === "left" ? .7 : .8;
     const height = width * 1.25 * 3 / 4;
@@ -1568,6 +1613,10 @@ for (const kind of ["source", "mirror", "aspect", "media"]) {
     close(current.calibration.bounds.right, .45 + width * .7, `${hand}: right padding around measured shoulder center`);
     close(current.calibration.bounds.top, .45 - height * .75, `${hand}: aspect-aware top padding`);
     close(current.calibration.bounds.bottom, .45 + height, `${hand}: aspect-aware bottom padding`);
+    const shiftedArm = geometry.getCalibrationModel().calibratedArmMetrics;
+    close(shiftedArm.shoulderWidthWorldUnits, 4 * .2 / (width * 1.3), "shifted/aspect-aware shoulders use actual projected span");
+    close(shiftedArm.shoulderToWristWorldUnits[hand], 4 * (hand === "left" ? .25 : .3) / (width * 1.3), "selected measured arm is shoulder-relative, not center-relative");
+    assert.equal(shiftedArm.shoulderToWristWorldUnits[other], null, "inactive arm remains null even when actually visible during hold");
     // The selected elbow joins the one-hand loss set (unlike the default
     // two-hand loss set). It keeps the same sustained-loss/recovery semantics.
     for (let at = 2250; at <= 6250; at += 250) current = geometry.processPoseSample(selectedPose(hand, at, releasedChanges));

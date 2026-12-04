@@ -109,9 +109,17 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  */
 
 /**
- * Read-only numerical interpretation observation, not restorable calibration
- * or live evidence. Source identity/aspect describe the current source; bounds,
- * baseline and shoulder may be retained from an invalidated generation.
+ * Measured averaged T-pose spans in projected scene units, not anatomical lengths.
+ * @typedef {Object} AeroCalibratedArmMetrics
+ * @property {"left" | "right" | null} activeHand Hand requirements at the successful commit, not current selection.
+ * @property {number} shoulderWidthWorldUnits Projected distance between measured shoulders.
+ * @property {Readonly<{left:number|null,right:number|null}>} shoulderToWristWorldUnits Projected measured spans; inactive one-handed arm is always null.
+ */
+
+/**
+ * Read-only numerical observation, not restorable calibration or live evidence.
+ * Source identity/aspect describe the current source; bounds, baseline, shoulder
+ * and arm metrics may be retained from an invalidated generation.
  * @typedef {Object} AeroCalibrationModel
  * @property {"aerobeat/calibration_model"} schema Observation schema.
  * @property {1} version Observation version.
@@ -127,6 +135,7 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  * @property {Readonly<AeroCalibratedBounds> | null} bounds Athlete top-left source-normalized bounds, not calibrated-grid coordinates.
  * @property {Readonly<{x:number,y:number}> | null} normalizedNoseBaseline Averaged calibration nose normalized against bounds: X right-positive, Y down-positive; not camera, world or [-1,1] deflection coordinates.
  * @property {number | null} calibratedShoulderWorldY Averaged shoulder in judge/world Y.
+ * @property {Readonly<AeroCalibratedArmMetrics> | null} calibratedArmMetrics Committed projected T-pose spans in judge/world scene units, not meters or overhead range of motion.
  * @property {Readonly<import("@aerobeat/web-contracts").AeroGridDescriptor>} grid Body grid.
  * @property {Readonly<import("@aerobeat/web-contracts").AeroGridDescriptor>} subgrid Body subgrid.
  * @property {Readonly<{padding:Readonly<AeroBodyGridPadding>,hysteresisRatio:number,directionHistoryWindowMs:number,directionMinimumMagnitude:number,calibrationDefaults:typeof calibrationDefaults,trackingLossHysteresisConsecutiveFails:number,recoveryHoldMs:number,lossDecisionAnchorNames:readonly AeroUpperBodyAnchorName[],upperBodyAnchorNames:readonly AeroUpperBodyAnchorName[],checkpointFreshnessMs:number,straightQualificationMs:number,straightContinuityGapMs:number,minimumParallaxHeadroom:number,activeHand:"left"|"right"|null,kneeVisibilityRequired:boolean,midGameRecalibrationEnabled:boolean}>} interpretation Actual normalized tuning and calibration/tracking defaults; no prediction or gameplay authority.
@@ -209,6 +218,7 @@ export function createAeroBodyGridService(options = {}) {
   let calibrationId = /** @type {string | null} */ (null);
   let bounds = /** @type {AeroCalibratedBounds | null} */ (null);
   let calibratedShoulderWorldY = /** @type {number | null} */ (null);
+  let calibratedArmMetrics = /** @type {Readonly<AeroCalibratedArmMetrics> | null} */ (null);
   let baselineNose = /** @type {{x: number, y: number} | null} */ (null);
   let calibrationState = /** @type {import("@aerobeat/web-contracts").AeroCalibrationState} */ ("uncalibrated");
   let readiness = /** @type {import("@aerobeat/web-contracts").AeroReadinessState} */ ("calibration_required");
@@ -779,6 +789,7 @@ export function createAeroBodyGridService(options = {}) {
     }
     bounds = nextGeometry.bounds;
     calibratedShoulderWorldY = 2.5 - 3 * nextGeometry.normalizedShoulderY;
+    calibratedArmMetrics = deepFreeze(nextGeometry.armMetrics);
     baselineNose = nextGeometry.nose;
     invalidationReason = null;
     freshCalibrationRequired = false;
@@ -1205,6 +1216,7 @@ export function createAeroBodyGridService(options = {}) {
     latestMeasuredNoseParallax = null;
     baselineNose = null;
     calibratedShoulderWorldY = null;
+    calibratedArmMetrics = null;
     latestAnchors = [];
     latestEntries = [];
     holdFrames = [];
@@ -1251,6 +1263,7 @@ export function createAeroBodyGridService(options = {}) {
       bounds: bounds === null ? null : { ...bounds },
       normalizedNoseBaseline: baselineNose === null ? null : { ...baselineNose },
       calibratedShoulderWorldY,
+      calibratedArmMetrics: calibratedArmMetrics === null ? null : { ...calibratedArmMetrics, shoulderToWristWorldUnits: { ...calibratedArmMetrics.shoulderToWristWorldUnits } },
       grid: { ...athleteBodyGrid4x3 },
       subgrid: { ...athleteBodySubgrid8x6 },
       interpretation: {
@@ -1637,7 +1650,23 @@ function calibratedGeometry(landmarks, aspect, padding, activeHand) {
     top: centerY - baseHeight / 2 - baseHeight * padding.top,
     bottom: centerY + baseHeight / 2 + baseHeight * padding.bottom
   };
-  return { bounds, nose: normalizeAgainstBounds(athleteNose, bounds), normalizedShoulderY: normalizeAgainstBounds({ x: centerX, y: centerY }, bounds).y };
+  // Same unbounded source -> athlete -> calibrated -> judge projection as
+  // wrist evidence: world X=4*x-.5, Y=2.5-3*y. Translation cancels in spans.
+  /** @param {NormalizedPoseLandmark} from @param {NormalizedPoseLandmark} to */
+  const projectedSpan = (from, to) => {
+    const a = normalizeAgainstBounds(cameraPreviewToAthlete(from), bounds);
+    const b = normalizeAgainstBounds(cameraPreviewToAthlete(to), bounds);
+    return Math.hypot(4 * (a.x - b.x), 3 * (a.y - b.y));
+  };
+  const armMetrics = {
+    activeHand,
+    shoulderWidthWorldUnits: projectedSpan(leftShoulder, rightShoulder),
+    shoulderToWristWorldUnits: {
+      left: activeHand !== "right" && leftWrist ? projectedSpan(leftShoulder, leftWrist) : null,
+      right: activeHand !== "left" && rightWrist ? projectedSpan(rightShoulder, rightWrist) : null
+    }
+  };
+  return { bounds, nose: normalizeAgainstBounds(athleteNose, bounds), normalizedShoulderY: normalizeAgainstBounds({ x: centerX, y: centerY }, bounds).y, armMetrics };
 }
 
 /** @param {{x: number, y: number}} point @param {AeroCalibratedBounds} bounds */
