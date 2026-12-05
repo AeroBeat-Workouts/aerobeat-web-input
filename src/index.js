@@ -7,6 +7,7 @@ import {
 } from "@aerobeat/web-contracts";
 
 export * from "./body-grid-service.js";
+export { isBodyMetricsProfile } from "./body-metrics-profile.js";
 
 /** @type {"aero.input.router"} */
 export const aeroInputRouterServiceId = "aero.input.router";

@@ -13,6 +13,10 @@ import {
   upperBodyAnchorNames
 } from "@aerobeat/web-contracts";
 
+import { copyBodyMetricsProfile, isBodyMetricsProfile } from "./body-metrics-profile.js";
+
+/** @typedef {import("./body-metrics-profile.js").AeroBodyMetricsProfile} AeroBodyMetricsProfile */
+/** @typedef {Readonly<{schema:"aerobeat/body_framing",version:1,measuredAt:number|null,fresh:boolean,fullBodyVisible:boolean,requiredAnchorNames:readonly string[],visible:Readonly<Record<string,boolean>>,confidence:Readonly<Record<string,number|null>>}>} AeroBodyFramingSnapshot */
 /** @typedef {import("@aerobeat/web-contracts").AeroPoseRoutingSample} AeroPoseRoutingSample */
 /** @typedef {import("@aerobeat/web-contracts").NormalizedPoseFrame} NormalizedPoseFrame */
 /** @typedef {import("@aerobeat/web-contracts").NormalizedPoseLandmark} NormalizedPoseLandmark */
@@ -126,6 +130,7 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  * @property {number} timestampMs Current service time; reading never advances it.
  * @property {string | null} calibrationId Retained calibration generation, if any.
  * @property {import("@aerobeat/web-contracts").AeroCalibrationState} calibrationState Current calibration state.
+ * @property {"measured_t_pose" | "restored_profile" | null} calibrationMethod Origin of the retained generation, not a live evidence claim.
  * @property {import("@aerobeat/web-contracts").AeroReadinessState} readiness Current readiness.
  * @property {string | null} invalidationReason Current invalidation reason.
  * @property {boolean} freshCalibrationRequired Whether a new calibration is required.
@@ -152,6 +157,9 @@ const calibrationVisibilityNames = Object.freeze([...upperBodyAnchorNames, "left
  * @property {(timestampMs: number, maximumAgeMs?: number) => AeroGameplayEvidenceSnapshot | null} getFreshEvidence Return current measured evidence only when safe and fresh.
  * @property {() => readonly AeroGameplayEvidenceSnapshot[]} getEvidenceHistory Return bounded immutable measured history.
  * @property {() => Readonly<AeroCalibrationModel>} getCalibrationModel Return a deeply immutable JSON-safe numerical observation without changing snapshots, listeners, clocks or evidence. No import/restore authority.
+ * @property {() => AeroBodyMetricsProfile | null} captureBodyMetrics Capture only a current valid committed generation.
+ * @property {(profile:unknown) => AeroBodyGridServiceSnapshot} restoreBodyMetrics Validate and request restore on the next current measured torso/required-arm frame; throws atomically for invalid/incompatible input.
+ * @property {() => AeroBodyFramingSnapshot} getFramingSnapshot Read measured full-body landmark visibility only, independent of gameplay gates.
  * @property {() => AeroBodyGridServiceSnapshot} getSnapshot Return latest immutable snapshot.
  * @property {(listener: (snapshot: AeroBodyGridServiceSnapshot) => void) => () => void} subscribe Subscribe to immutable snapshots.
  * @property {() => void} destroy Destroy session-only state and subscribers.
@@ -180,7 +188,13 @@ let bodyGridInstanceSequence = 0;
  */
 export function createAeroBodyGridService(options = {}) {
   const defaultAspect = positive(options.sourceAspectRatio, 16 / 9);
-  const padding = normalizePadding(options.padding);
+  let padding = normalizePadding(options.padding);
+  /** @type {AeroBodyMetricsProfile | null} */
+  let pendingRestore = null;
+  /** @type {Map<string, NormalizedPoseLandmark> | null} */
+  let framingLandmarks = null;
+  /** @type {number | null} */
+  let framingMeasuredAt = null;
   const hysteresisRatio = bounded(options.hysteresisRatio, 0.025, 0, 0.2);
   const historyCapacity = Math.max(8, Math.trunc(positive(options.historyCapacity, 120)));
   const directionHistoryWindowMs = bounded(options.directionHistoryWindowMs, 180, 40, 500);
@@ -215,6 +229,8 @@ export function createAeroBodyGridService(options = {}) {
   // calibration-required until a real non-T-pose frame observes release.
   let recoveryReleaseSatisfied = false;
   let calibrationSequence = 0;
+  /** @type {"measured_t_pose" | "restored_profile" | null} */
+  let calibrationMethod = null;
   let calibrationId = /** @type {string | null} */ (null);
   let bounds = /** @type {AeroCalibratedBounds | null} */ (null);
   let calibratedShoulderWorldY = /** @type {number | null} */ (null);
@@ -364,6 +380,9 @@ export function createAeroBodyGridService(options = {}) {
    * @param {string} reason
    */
   function invalidateCalibration(reason) {
+    pendingRestore = null;
+    framingLandmarks = null;
+    framingMeasuredAt = null;
     calibrationState = reason === "tracking_lost" ? "tracking_lost" : "invalidated";
     readiness = reason === "tracking_lost" ? "paused_tracking" : "calibration_required";
     invalidationReason = reason;
@@ -602,6 +621,8 @@ export function createAeroBodyGridService(options = {}) {
     }
 
     const landmarks = measuredLandmarkMap(sample);
+    framingLandmarks = new Map([...landmarks].map(([name, point]) => [name, { ...point }]));
+    framingMeasuredAt = sample.measurementTimestampMs;
     calibrationChecklist = calibrationStatus(landmarks, kneeVisibilityRequired, sample.measurementTimestampMs, activeHand);
     const lossAnchorsVisible = requiredLossNames().every((name) => (landmarks.get(name)?.confidence ?? 0) >= calibrationDefaults.requiredConfidence);
     allRequiredAnchorsVisible = lossAnchorsVisible && requiredUpperBodyNames().every((name) => (landmarks.get(name)?.confidence ?? 0) >= calibrationDefaults.requiredConfidence);
@@ -639,7 +660,39 @@ export function createAeroBodyGridService(options = {}) {
       }
     }
 
-    updateCalibration(sample, landmarks);
+    if (pendingRestore !== null) {
+      // A request is not a qualified T-pose hold. Only a new, current, real
+      // required upper-body measurement can give the saved proportions placement.
+      if (allRequiredAnchorsVisible && sample.measurementTimestampMs === timestampMs) {
+        const geometry = restoredGeometry(landmarks, sourceAspect, pendingRestore);
+        if (geometry !== null) {
+          const profile = pendingRestore;
+          padding = { ...profile.padding };
+          bounds = geometry.bounds;
+          baselineNose = geometry.nose;
+          calibratedShoulderWorldY = 2.5 - 3 * geometry.normalizedShoulderY;
+          calibratedArmMetrics = deepFreeze({ activeHand,
+            shoulderWidthWorldUnits: profile.shoulderWidthWorldUnits,
+            shoulderToWristWorldUnits: {
+              left: activeHand === "right" ? null : profile.shoulderToWristWorldUnits.left,
+              right: activeHand === "left" ? null : profile.shoulderToWristWorldUnits.right
+            } });
+          calibrationId = `${instanceId}-${++calibrationSequence}`;
+          calibrationMethod = "restored_profile";
+          pendingRestore = null;
+          invalidationReason = null;
+          freshCalibrationRequired = false;
+          trackingPaused = false;
+          calibrationState = "calibrated";
+          readiness = "countdown";
+          recoveryArmed = false;
+          resetLossAndRecoveryClocks();
+          resetMeasuredHistories();
+        }
+      }
+    } else {
+      updateCalibration(sample, landmarks);
+    }
     if (calibrationId !== null && bounds !== null) {
       mapMeasuredAnchors(sample, landmarks);
     } else {
@@ -775,6 +828,7 @@ export function createAeroBodyGridService(options = {}) {
     calibrationSequence += 1;
     const priorCalibrationId = calibrationId;
     calibrationId = `${instanceId}-${calibrationSequence}`;
+    calibrationMethod = "measured_t_pose";
     // A committed recalibration replaces the evidence stream: any latestEvidence
     // still published belongs to the PREVIOUS calibration generation (a loss or
     // source change keeps the last measured frame alive until it is explicitly
@@ -1246,6 +1300,53 @@ export function createAeroBodyGridService(options = {}) {
     return sample;
   }
 
+  /** @returns {AeroBodyMetricsProfile | null} */
+  function captureBodyMetrics() {
+    if (destroyed || calibrationId === null || calibratedArmMetrics === null ||
+        freshCalibrationRequired || trackingPaused || anchorsFrozen ||
+        latestSnapshot.retainedGeometryDimmed || !allRequiredAnchorsVisible ||
+        lastMeasuredAt === null || timestampMs - lastMeasuredAt >= calibrationDefaults.trackingLossPauseMs) return null;
+    const profile = { version: 1, units: "projected_world",
+      shoulderWidthWorldUnits: calibratedArmMetrics.shoulderWidthWorldUnits,
+      shoulderToWristWorldUnits: { ...calibratedArmMetrics.shoulderToWristWorldUnits }, padding: { ...padding } };
+    return isBodyMetricsProfile(profile) ? copyBodyMetricsProfile(profile) : null;
+  }
+
+  /** @param {unknown} profile */
+  function restoreBodyMetrics(profile) {
+    // All validation precedes any state mutation, including hand compatibility.
+    const next = copyBodyMetricsProfile(profile);
+    /** @type {("left" | "right")[]} */
+    const requiredHands = activeHand === null ? ["left", "right"] : [activeHand];
+    if (requiredHands.some((hand) => next.shoulderToWristWorldUnits[hand] === null)) {
+      throw new TypeError("Body metrics profile lacks a required measured arm span");
+    }
+    if (destroyed) return latestSnapshot;
+    invalidateCalibration("body_metrics_restore");
+    pendingRestore = next;
+    trackingPaused = calibrationId !== null;
+    allRequiredAnchorsVisible = false;
+    calibrationChecklist = calibrationStatus(null, kneeVisibilityRequired, null, activeHand);
+    return publish();
+  }
+
+  /** @returns {AeroBodyFramingSnapshot} */
+  function getFramingSnapshot() {
+    const requiredAnchorNames = [...upperBodyAnchorNames, ...measuredKneeLandmarkNames];
+    const fresh = !destroyed && framingMeasuredAt !== null && timestampMs - framingMeasuredAt >= 0 &&
+      timestampMs - framingMeasuredAt < calibrationDefaults.trackingLossPauseMs;
+    const visible = Object.fromEntries(requiredAnchorNames.map((name) => {
+      const point = fresh ? framingLandmarks?.get(name) : null;
+      return [name, Boolean(point && point.confidence >= calibrationDefaults.requiredConfidence &&
+        point.x >= 0 && point.x <= 1 && point.y >= 0 && point.y <= 1)];
+    }));
+    const confidence = Object.fromEntries(requiredAnchorNames.map((name) =>
+      [name, fresh ? framingLandmarks?.get(name)?.confidence ?? null : null]));
+    return deepFreeze({ schema: "aerobeat/body_framing", version: 1,
+      measuredAt: framingMeasuredAt, fresh, fullBodyVisible: requiredAnchorNames.every((name) => visible[name]),
+      requiredAnchorNames, visible, confidence });
+  }
+
   /** @returns {Readonly<AeroCalibrationModel>} */
   function getCalibrationModel() {
     return deepFreeze({
@@ -1254,6 +1355,7 @@ export function createAeroBodyGridService(options = {}) {
       timestampMs,
       calibrationId,
       calibrationState: destroyed ? "invalidated" : calibrationState,
+      calibrationMethod,
       readiness: destroyed ? "destroyed" : readiness,
       invalidationReason,
       freshCalibrationRequired,
@@ -1319,6 +1421,9 @@ export function createAeroBodyGridService(options = {}) {
       midGameRecalibrationEnabled = enabled === true;
     },
     getFreshEvidence,
+    captureBodyMetrics,
+    restoreBodyMetrics,
+    getFramingSnapshot,
     getCalibrationModel,
     getEvidenceHistory() {
       return Object.freeze([...evidenceHistory]);
@@ -1667,6 +1772,43 @@ function calibratedGeometry(landmarks, aspect, padding, activeHand) {
     }
   };
   return { bounds, nose: normalizeAgainstBounds(athleteNose, bounds), normalizedShoulderY: normalizeAgainstBounds({ x: centerX, y: centerY }, bounds).y, armMetrics };
+}
+
+/**
+ * Invert the existing judge projection using current measured shoulder separation.
+ * Saved spans are dimensionless projected proportions; they cannot yield metres.
+ * Current shoulder tilt and source aspect determine the scale, and placement is
+ * centered on the current shoulders. No saved/current wrist is invented.
+ * @param {Map<string, NormalizedPoseLandmark>} landmarks
+ * @param {number} aspect
+ * @param {AeroBodyMetricsProfile} profile
+ */
+function restoredGeometry(landmarks, aspect, profile) {
+  const left = landmarks.get("left_shoulder");
+  const right = landmarks.get("right_shoulder");
+  const nose = landmarks.get("nose");
+  if (!left || !right || !nose) return null;
+  const p = profile.padding;
+  const heightPerWidth = aspect * (athleteBodyGrid4x3.rows / athleteBodyGrid4x3.columns) *
+    (1 + p.top + p.bottom) / (1 + p.left + p.right);
+  const width = Math.hypot(4 * (left.x - right.x), 3 * (left.y - right.y) / heightPerWidth) /
+    profile.shoulderWidthWorldUnits;
+  const baseWidth = width / (1 + p.left + p.right);
+  const baseHeight = baseWidth * aspect * (athleteBodyGrid4x3.rows / athleteBodyGrid4x3.columns);
+  if (![width, baseWidth, baseHeight].every((value) => Number.isFinite(value) && value > Number.EPSILON)) return null;
+  const centerX = 1 - (left.x + right.x) / 2;
+  const centerY = (left.y + right.y) / 2;
+  const bounds = {
+    left: centerX - baseWidth / 2 - baseWidth * p.left,
+    right: centerX + baseWidth / 2 + baseWidth * p.right,
+    top: centerY - baseHeight / 2 - baseHeight * p.top,
+    bottom: centerY + baseHeight / 2 + baseHeight * p.bottom
+  };
+  if (!Object.values(bounds).every(Number.isFinite)) return null;
+  const normalizedNose = normalizeAgainstBounds(cameraPreviewToAthlete(nose), bounds);
+  if (![normalizedNose.x, normalizedNose.y].every(Number.isFinite)) return null;
+  return { bounds, nose: normalizedNose,
+    normalizedShoulderY: normalizeAgainstBounds({ x: centerX, y: centerY }, bounds).y };
 }
 
 /** @param {{x: number, y: number}} point @param {AeroCalibratedBounds} bounds */
