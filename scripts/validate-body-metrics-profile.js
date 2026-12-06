@@ -170,7 +170,7 @@ assert.equal(repeat.getEvidenceHistory().length, 0);
 assert.equal(repeat.getFreshEvidence(2000), null);
 repeat.processPoseSample(frame(2000));
 assert.equal(repeat.getSnapshot().tracking.freshCalibrationRequired, true);
-repeat.advanceTime(2500);
+repeat.advanceTime(3000);
 repeat.processPoseSample(frame(2250));
 assert.equal(repeat.getSnapshot().tracking.freshCalibrationRequired, true, "stale measurement cannot place a restore");
 const missingRight = frame(2550);
@@ -183,21 +183,147 @@ assert.equal(repeat.getSnapshot().calibration.readiness, "countdown");
 assert.equal(repeat.getEvidenceHistory().length, 1);
 assert.ok(repeat.getSnapshot().straightQualifications.every((state) => !state.semanticQualified));
 
+// Idle ticks can lead genuine asynchronous measurements without restamping them.
+// Both cases use the real profile captured from the native 2000ms hold above.
+for (const age of [100, 749]) {
+  const service = createAeroBodyGridService();
+  service.restoreBodyMetrics(profile);
+  service.advanceTime(1000);
+  const measuredAt = 1000 - age;
+  const delayed = frame(measuredAt);
+  const originalFrame = structuredClone(delayed);
+  service.processPoseSample(delayed);
+  const snapshot = service.getSnapshot();
+  assert.equal(service.getCalibrationModel().calibrationMethod, "restored_profile", `${age}ms delayed restore`);
+  assert.equal(snapshot.calibration.readiness, "countdown");
+  assert.equal(snapshot.calibrationChecklist.qualified, false, "relaxed measurements do not require a T-pose");
+  assert.equal(service.getCalibrationModel().timestampMs, 1000, "measurement does not rewind the service clock");
+  assert.equal(snapshot.latestEvidence?.measurementTimestampMs, measuredAt);
+  assert.equal(snapshot.latestEvidence?.measuredSourceFrameId, `measured-frame:camera:${measuredAt}`);
+  assert.equal(service.getFramingSnapshot().measuredAt, measuredAt);
+  assert.equal(service.getFramingSnapshot().fresh, true);
+  assert.equal(service.getEvidenceHistory().length, 1);
+  assert.deepEqual(delayed, originalFrame, "input frame and original timestamp remain unchanged");
+}
+for (const age of [750, 751, 1000]) {
+  const service = createAeroBodyGridService();
+  service.restoreBodyMetrics(profile);
+  service.advanceTime(2000);
+  service.processPoseSample(frame(2000 - age));
+  assert.equal(service.getSnapshot().calibration.calibrationId, null, `${age}ms old measurement cannot restore`);
+  assert.equal(service.getSnapshot().latestEvidence, null);
+  assert.equal(service.getCalibrationModel().timestampMs, 2000);
+  service.processPoseSample(frame(2001));
+  assert.equal(service.getCalibrationModel().calibrationMethod, "restored_profile", "a rejected stale frame does not cancel the request");
+}
+
+// Each required real anchor must pass individually, even within the async window.
+for (const name of ["nose", "left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist"]) {
+  for (const failure of ["missing", "low-confidence"]) {
+    const service = createAeroBodyGridService();
+    service.restoreBodyMetrics(profile);
+    service.advanceTime(1000);
+    const incomplete = frame(900);
+    if (failure === "missing") incomplete.landmarks = incomplete.landmarks.filter((point) => point.name !== name);
+    else incomplete.landmarks.find((point) => point.name === name).confidence = .49;
+    service.processPoseSample(incomplete);
+    assert.equal(service.getSnapshot().calibration.calibrationId, null, `${failure} ${name} cannot restore`);
+    assert.equal(service.getSnapshot().latestEvidence, null);
+    service.processPoseSample(frame(901));
+    assert.equal(service.getCalibrationModel().calibrationMethod, "restored_profile");
+  }
+}
+
+// Public measured routing samples let timestamp and source-frame identity filters
+// be exercised independently; every sample still contains the real fixture joints.
+/** @param {number} time @param {string} id */
+function measuredSample(time, id) {
+  const measured = frame(time);
+  return { schema: "aerobeat/pose_routing_sample", version: 1, sourceId: measured.sourceId,
+    routeEpoch: "profile-regression", measuredSourceFrameId: id, targetTimestampMs: time,
+    measurementTimestampMs: time, predictionHorizonMs: 0, provenance: "measured",
+    landmarks: measured.landmarks, mirrored: measured.mirrored };
+}
+for (const rejected of [
+  measuredSample(800, "different-frame-same-time"),
+  measuredSample(900, "original-frame"),
+  measuredSample(799, "out-of-order-frame")
+]) {
+  const service = createAeroBodyGridService();
+  service.processPoseSample(measuredSample(800, "original-frame"));
+  service.restoreBodyMetrics(profile);
+  service.advanceTime(1000);
+  service.processPoseSample(rejected);
+  assert.equal(service.getSnapshot().calibration.calibrationId, null, `reject ${rejected.measuredSourceFrameId}`);
+  assert.equal(service.getSnapshot().latestEvidence, null);
+  assert.equal(service.getFramingSnapshot().measuredAt, null, "rejected samples do not repopulate framing cleared by restore");
+  service.processPoseSample(measuredSample(901, "next-real-frame"));
+  assert.equal(service.getCalibrationModel().calibrationMethod, "restored_profile");
+  assert.equal(service.getSnapshot().latestEvidence?.measurementTimestampMs, 901);
+}
+
 // A source/media/mirror/aspect or hand change voids an outstanding request.
 for (const change of [
-  (service) => service.processPoseSample(frame(20, { sourceId: "new" })),
-  (service) => service.processPoseSample(frame(20), { sourceChangeId: "new-media" }),
-  (service) => service.processPoseSample(frame(20, { mirrored: false })),
-  (service) => service.processPoseSample(frame(20), { sourceAspectRatio: 1 }),
-  (service) => service.setActiveHand("left")
+  (service, time) => service.processPoseSample(frame(time, { sourceId: "new" })),
+  (service, time) => service.processPoseSample(frame(time), { sourceChangeId: "new-media" }),
+  (service, time) => service.processPoseSample(frame(time, { mirrored: false })),
+  (service, time) => service.processPoseSample(frame(time), { sourceAspectRatio: 1 }),
+  (service, time) => { service.setActiveHand("left"); service.processPoseSample(frame(time)); }
 ]) {
   const service = createAeroBodyGridService();
   service.processPoseSample(frame(0));
   service.restoreBodyMetrics(profile);
-  change(service);
+  change(service, 20);
+  change(service, 30);
   assert.equal(service.getSnapshot().tracking.freshCalibrationRequired, true);
-  assert.equal(service.getCalibrationModel().calibrationMethod, null);
+  assert.equal(service.getCalibrationModel().calibrationMethod, null, "later stable-context frames cannot revive the cancelled request");
+  service.restoreBodyMetrics(profile);
+  change(service, 40);
+  assert.equal(service.getCalibrationModel().calibrationMethod, "restored_profile", "explicit re-request works in the new context");
 }
+
+// Explicit Recalibrate cancels a queued restore and retains the original measured
+// 2000ms T-pose path, including real 100ms inference lag between ticks and frames.
+const recalibrated = createAeroBodyGridService();
+recalibrated.processPoseSample(frame(0));
+recalibrated.restoreBodyMetrics(profile);
+recalibrated.resetCalibration();
+recalibrated.advanceTime(200);
+recalibrated.processPoseSample(frame(100));
+assert.equal(recalibrated.getSnapshot().calibration.calibrationId, null, "reset cancels pending restore on a relaxed frame");
+for (let time = 250; time <= 2250; time += 250) {
+  recalibrated.advanceTime(time + 100);
+  recalibrated.processPoseSample(frame(time, { tpose: true }));
+  if (time < 2250) assert.equal(recalibrated.getSnapshot().calibration.calibrationId, null, "the full measured 2000ms hold is required");
+}
+assert.equal(recalibrated.getCalibrationModel().calibrationMethod, "measured_t_pose");
+assert.equal(recalibrated.getSnapshot().calibration.readiness, "countdown");
+assert.equal(recalibrated.getCalibrationModel().timestampMs, 2350);
+assert.equal(recalibrated.getSnapshot().latestEvidence?.measurementTimestampMs, 2250);
+
+// An accepted but 750ms-old qualified sample cannot restore, yet must start the
+// ordinary hold. No new freshness gate belongs on ordinary measured calibration.
+const fallback = createAeroBodyGridService();
+fallback.restoreBodyMetrics(profile);
+fallback.advanceTime(750);
+fallback.processPoseSample(frame(0, { tpose: true }));
+assert.equal(fallback.getSnapshot().calibrationChecklist.qualified, true);
+assert.equal(fallback.getSnapshot().calibration.state, "holding");
+assert.equal(fallback.getSnapshot().calibration.calibrationId, null);
+
+// Keep all accepted samples too old to restore while completing a genuine hold.
+// A measured commit must consume the request, not let the next relaxed frame
+// overwrite the measured generation with saved proportions.
+const measuredFallback = createAeroBodyGridService();
+measuredFallback.restoreBodyMetrics(profile);
+measuredFallback.advanceTime(2750);
+for (let time = 0; time <= 2000; time += 250) measuredFallback.processPoseSample(frame(time, { tpose: true }));
+assert.equal(measuredFallback.getCalibrationModel().calibrationMethod, "measured_t_pose");
+const measuredId = measuredFallback.getSnapshot().calibration.calibrationId;
+assert.ok(measuredId);
+measuredFallback.processPoseSample(frame(2800));
+assert.equal(measuredFallback.getCalibrationModel().calibrationMethod, "measured_t_pose");
+assert.equal(measuredFallback.getSnapshot().calibration.calibrationId, measuredId, "measured commit clears pending restore");
 
 // No frame/tick may invent a T-pose hold or commit a requested restore.
 const silent = createAeroBodyGridService();

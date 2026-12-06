@@ -660,10 +660,15 @@ export function createAeroBodyGridService(options = {}) {
       }
     }
 
+    let restoredThisFrame = false;
     if (pendingRestore !== null) {
       // A request is not a qualified T-pose hold. Only a new, current, real
       // required upper-body measurement can give the saved proportions placement.
-      if (allRequiredAnchorsVisible && sample.measurementTimestampMs === timestampMs) {
+      // Inference may arrive after an idle tick: use the existing freshness
+      // window without changing either the measurement or monotonic clock.
+      const measurementAgeMs = timestampMs - sample.measurementTimestampMs;
+      if (allRequiredAnchorsVisible && measurementAgeMs >= 0 &&
+          measurementAgeMs < calibrationDefaults.trackingLossPauseMs) {
         const geometry = restoredGeometry(landmarks, sourceAspect, pendingRestore);
         if (geometry !== null) {
           const profile = pendingRestore;
@@ -688,9 +693,13 @@ export function createAeroBodyGridService(options = {}) {
           recoveryArmed = false;
           resetLossAndRecoveryClocks();
           resetMeasuredHistories();
+          restoredThisFrame = true;
         }
       }
-    } else {
+    }
+    if (!restoredThisFrame) {
+      // An outstanding profile request must not starve normal measured T-pose
+      // calibration when this frame cannot place the saved geometry.
       updateCalibration(sample, landmarks);
     }
     if (calibrationId !== null && bounds !== null) {
@@ -829,6 +838,7 @@ export function createAeroBodyGridService(options = {}) {
     const priorCalibrationId = calibrationId;
     calibrationId = `${instanceId}-${calibrationSequence}`;
     calibrationMethod = "measured_t_pose";
+    pendingRestore = null;
     // A committed recalibration replaces the evidence stream: any latestEvidence
     // still published belongs to the PREVIOUS calibration generation (a loss or
     // source change keeps the last measured frame alive until it is explicitly

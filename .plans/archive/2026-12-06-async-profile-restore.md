@@ -1,0 +1,36 @@
+# Restore saved calibration from genuine asynchronous camera frames
+
+Status: C4-approved source repair, December 6, 04:45 ET; diagnosis complete before code.
+Owner: C19, reporting to pico/session-43415b9f-d800-4133-977e-393b093a76a8.
+Producer Bead: aerobeat-web-assembly-lzhbs. External Root acceptance: aerobeat-web-assembly-zffk.3.69.14.12 (000c/Integration467; do not take ownership).
+Repository: .accessibility-input, clean detached45f53c21e31f7ae9b6798418d1fd906b2167656d.
+Current decision: replace restore's exact clock equality with the existing accepted-measurement freshness window, age >=0 and <750ms; preserve normal measured T-pose processing whenever a restore does not commit. Clear an outstanding request if a measured T-pose commits instead. Do not change other calibration or evidence gates.
+Next acceptance check: existing public SDK profile validator must restore from donor-captured proportions with advanceTime(1000) followed by unchanged relaxed frame900, while rejecting stale/duplicate/out-of-order/missing frames and preserving explicit Recalibrate.
+Goal cap: Maximum safe integer. UI fidelity: not applicable (nonvisual input-service repair). Screenshots: N/A for source API checks; actual saved-profile return/reload remains Root future8 acceptance.
+
+## Scope and documentation
+
+Own body-grid-service.js, the existing scripts/validate-body-metrics-profile.js regression and README contract. No Root adapter, UI, input timestamps, profile schema, model, timers, 750ms/90s policies, browser, build, hardware or frozen7 changes. Publish a successor review pin from45f, then normal Root intake preserves renderer864df60 and the final theme pins. Existing historical field/guard requirements remain unchanged.
+
+## Diagnosis before code
+
+**Observed failure.** Root real7 reload receives visible current measurements but stays invalidated with no calibration ID; a later qualified T-pose also cannot commit. Integration/000c independently reproduced the exact public SDK failure and controls. C19's source inspection confirms it.
+
+**Expected behavior.** A new accepted real torso/required-arm measurement within the existing750ms visibility window places saved proportions without a T-pose. Old, repeated or out-of-order samples do not place a profile. A request must not disable ordinary T-pose calibration or explicit reset/Recalibrate.
+
+**Execution and cause.** restoreBodyMetrics invalidates and queues the profile. advanceTime1187–1191 moves the service clock forward. processPoseSample608 retains max(service clock, measurement time). After duplicate/order rejection580–599 and context invalidation611–620, restore663–667 requires measurement time === service clock. A genuine100ms-delayed measurement can never meet that equality during normal idle-tick interleaving. Pending state remains nonnull and the exclusive else693–694 prevents updateCalibration. The existing regression174–175 incorrectly labels a250ms-old frame stale, enforcing the defect rather than the established750ms policy.
+
+**Alternatives and controls.** Wrong profile/geometry is contradicted by genuine donor capture and the same relaxed frame restoring when delivered before the idle tick. Reset plus the original delayed2000ms hold commits normally, ruling out invalid T-pose measurements. Initial context establishment does not clear a request; a genuine later media/source/mirror/aspect/hand change correctly does. Root's reduced native reason does not expose exact clock pairs; exact equality causality is source/API reproduction, not claimed unrecorded runtime instrumentation.
+
+**Prior attempts and unknowns.** There has been no producer repair yet. Adapter re-request/reset cannot fix equality, and suppressing idle ticks or restamping would violate scope. Actual future8 reload behavior is unknown until Integration takes the successor. No other gate changes are proposed.
+
+**Minimal reproduction and verification.** Capture a profile using the real SDK's normal measured2000ms T-pose hold. On a fresh service request restore, advanceTime1000, then process a relaxed frame900. Baseline remains invalidated; repaired source must report restored_profile/countdown with a new ID and preserve measurement900. Test749/750 boundaries, absent/low confidence arms, duplicate timestamp and frame identity, order, true context changes, and explicit reset followed by the original2000ms measured hold. Exercise fallback with a qualified frame that cannot commit a stale restore. The full existing input unit suite checks adjacent evidence/tracking behavior. No additional proof framework or mandatory counterfactual lane.
+
+**Debugging record.** Problem: saved camera calibration never returns after asynchronous inference. Symptom: qualified/visible measurements but no ID. Cause: exact timestamp equality plus exclusive pending-restore branch. Evidence: public SDK reproduction and source path above. Failed approaches: none in producer; adapter controls prove profile and measured calibration work. Correction: existing freshness window, nonexclusive fallback, discard request on measured commit. Verification: focused existing validator and all input units. Remaining uncertainty: actual Root future8 flow.
+
+## Tasks
+
+1. DONE — own producer Bead lzhbs claimed and linked as blocking Root .14.12; Root ownership unchanged. Clean45f original profile cohort passed before the production change.
+2. DONE — source uses the existing0–<750ms age window and accepted-frame filters, with ordinary T-pose fallback unless restore commits. Measured calibration clears the pending request. Verified direct child bcbef2f7 changed only the existing profile validator; parent reviewed its diff. Tests cover100/749 success without timestamp/frame-ID mutation,750/751/1000 rejection, each required anchor missing/low confidence, independent duplicate-time/frame-ID/order rejection, context/hand changes, original2000ms Recalibrate with100ms inference lag, and fallback/pending-clear. The child's first framing assertion incorrectly expected pre-request framing to survive invalidation; it was corrected to the existing null contract. No production change for that test mistake.
+3. DONE — README updated; parent reviewed all production/test changes. Final1757 PASS/exit0, collected: JSDoc/imports/components and all5 existing unit validators (predictive routing, body grid, profile restore/framing, measured nose, eight-way Flow), plus whitespace.1755 source checks/diff and1756 adjacent units also PASS/collected. Child focused validator PASS twice. No source/browser gate was weakened; npm test's browser component was deliberately not run in this source-only assignment. No counterfactual lane was needed. No browser or hardware work launched.
+4. SOURCE-READY HANDOFF — archive this completed source record and publish only body-grid-service.js, the existing profile validator, README and this plan on review/014-restore-freshness-c19. The exact successor pin/tree is recorded in producer Bead lzhbs and the467/C4 delivery. Close only the producer Bead after successful delivery. Root .14.12 and actual future8 relaxed saved-return/reload plus explicit Recalibrate remain external, under unchanged750ms/90s. Preserve renderer864df60, finalthemes and frozen7; no installed or physical acceptance claimed.
