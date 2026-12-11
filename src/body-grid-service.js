@@ -279,6 +279,7 @@ export function createAeroBodyGridService(options = {}) {
   // Initial calibration (bounds null) and pause-screen / recovery recalibration
   // (freshCalibrationRequired or trackingPaused) are unaffected by this gate.
   let midGameRecalibrationEnabled = true;
+  let calibrationCaptureEnabled = true;
   let latestEvidence = /** @type {AeroGameplayEvidenceSnapshot | null} */ (null);
   let latestKneeVisualPose = /** @type {InternalMeasuredKneeVisualPose | null} */ (null);
   /** @type {AeroBodyGridAnchorSnapshot[]} */
@@ -741,9 +742,11 @@ export function createAeroBodyGridService(options = {}) {
     // remain active, so a T-pose held during a move no longer commits a new
     // calibration generation that would pause the game.
     const midGameGestureBlocked = ordinaryHealthyRefire && !midGameRecalibrationEnabled;
-    const qualified = !midGameGestureBlocked && calibrationChecklist.qualified &&
+    const poseQualified = !midGameGestureBlocked && calibrationChecklist.qualified &&
       (!ordinaryHealthyRefire || wristsInsideCalibratedBounds(landmarks, bounds, activeHand));
-    if (calibrationId !== null && !releaseObserved && !qualified) {
+    // Permission gates measurement, not the real checklist/Pause or pose release.
+    const qualified = calibrationCaptureEnabled && poseQualified;
+    if (calibrationId !== null && !releaseObserved && !poseQualified) {
       releaseObserved = true;
       recoveryReleaseSatisfied = false;
     }
@@ -1429,6 +1432,13 @@ export function createAeroBodyGridService(options = {}) {
     setMidGameRecalibrationEnabled(enabled) {
       if (destroyed) return;
       midGameRecalibrationEnabled = enabled === true;
+    },
+    /** Permit new T-pose measurements without disabling restore, tracking or Pause. @param {boolean} enabled */
+    setCalibrationCaptureEnabled(enabled) {
+      if (destroyed || calibrationCaptureEnabled === (enabled === true)) return;
+      calibrationCaptureEnabled = enabled === true;
+      holdStartedAt = null;
+      holdFrames = [];
     },
     getFreshEvidence,
     captureBodyMetrics,
